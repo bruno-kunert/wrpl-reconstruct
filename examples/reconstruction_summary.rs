@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let results = report.final_results(&recording);
     match results.map_err(|e| e.to_string())? {
         Some(results) => {
-            let joined = results.join(&timeline.players);
+            let joined = results.join(timeline);
             println!(
                 "results: {} rows, {} joined to a slot, final {}",
                 results.rows.len() + results.omitted_rows,

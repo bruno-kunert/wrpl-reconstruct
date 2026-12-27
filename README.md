@@ -149,7 +149,7 @@ Five private recordings of both formats were checked with a separate packet walk
 - Vehicle models and award keys are native names. Readable names need game assets.
 - Movement is what was recorded. Packed ground positions lack the height of the level.
 - Server recordings give health after a hit as grades, not exact values. Not every hit is recorded.
-- A missing part ends the pass before the gap. A file cut off inside its packets gives no report but an error that names the part or the input. See [incomplete recordings](docs/reconstruction.md#incomplete-recordings).
+- A missing part ends the pass, or every identity if the recording continues after it. A file cut off inside its packets gives no report but an error that names the part or the input. See [incomplete recordings](docs/reconstruction.md#incomplete-recordings).
 - One report needs one full pass. There is no checkpointing or incremental API.
 - The API can change before 1.0.
 

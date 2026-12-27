@@ -50,8 +50,8 @@ pub(crate) struct World {
     track_points: usize,
     last_untimed_state_packet: Option<u64>,
     retention: Retention,
-    /// The seek snapshot the traversal entered at, if any.
-    seek: Option<u16>,
+    /// Where the state above begins.
+    scope: StateScope,
     unattached: BTreeMap<EntityId, UnattachedStatus>,
     /// Present only while a gameplay timeline is requested. Never feeds back
     /// into the state, events or coverage above.
@@ -92,7 +92,7 @@ impl World {
             track_points: 0,
             last_untimed_state_packet: None,
             retention,
-            seek: None,
+            scope: StateScope::FromStart,
             unattached: BTreeMap::new(),
             timeline: None,
         }
@@ -130,7 +130,7 @@ impl World {
                     .map(|e| e.episode)
                     .ok_or(TargetGap::Unbound),
                 Err(Issue::UnitIndexAmbiguous) => Err(TargetGap::Ambiguous),
-                Err(_) if self.seek.is_some() => Err(TargetGap::BeforeEntry),
+                Err(_) if self.is_partial() => Err(TargetGap::BeforeEntry),
                 Err(_) => Err(TargetGap::Unbound),
             },
         };
@@ -257,14 +257,27 @@ impl World {
     /// to IDs without an episode since the entry are not treated as unseen
     /// in the recording, and are never bound to a later creation.
     pub(crate) fn enter_seek(&mut self, anchor_part: u16) {
-        self.seek = Some(anchor_part);
+        self.scope = StateScope::SinceSeekEntry { anchor_part };
     }
 
-    fn scope(&self) -> StateScope {
-        match self.seek {
-            None => StateScope::FromStart,
-            Some(anchor_part) => StateScope::SinceSeekEntry { anchor_part },
+    /// Ends every identity at a missing part, whose removals, creations and
+    /// references are unknown. What follows is known as after a seek entry.
+    pub(crate) fn enter_after_gap(&mut self, part: u16) {
+        self.scope = StateScope::SinceMissingPart { part };
+        self.entities.clear();
+        self.slots.clear();
+        self.indices.clear();
+        self.players.clear();
+        self.pending.clear();
+        self.unattached.clear();
+        if let Some(t) = &mut self.timeline {
+            t.lose();
         }
+    }
+
+    /// Whether entities can be live that this state does not know.
+    fn is_partial(&self) -> bool {
+        self.scope != StateScope::FromStart
     }
 
     /// Entity, player and unattached states that [`Self::snapshot`] clones.
@@ -327,7 +340,7 @@ impl World {
     }
 
     fn gap(&self, id: EntityId) -> EntityGap {
-        entity_gap(&self.slots, self.seek.is_some(), id)
+        entity_gap(&self.slots, self.is_partial(), id)
     }
 
     fn association(&self, slot: PlayerSlot, player: &Player) -> Association {
@@ -382,7 +395,7 @@ impl World {
 
     pub(crate) fn summary(&self, through_ms: Option<u32>) -> Summary {
         let mut s = Summary {
-            scope: self.scope(),
+            scope: self.scope,
             through_ms,
             live_entities: self.entities.len(),
             live_vehicles: 0,
@@ -566,7 +579,7 @@ impl World {
         self.note(Metric::EntityCreated);
         self.event(EventKind::EntityCreated(episode), at, Provenance::Observed);
         while let Some(slot) = self.take_pending(id) {
-            if self.seek.is_some() {
+            if self.is_partial() {
                 // The prefix that would tell a first creation from a reuse
                 // of an ID removed before the entry is not available.
                 self.issue(Issue::ReferenceIdentityBeforeEntry, at);
@@ -614,7 +627,7 @@ impl World {
     pub(crate) fn destroy(&mut self, id: EntityId, at: PacketProvenance) -> Result<()> {
         self.unattached.remove(&id);
         let Some(entity) = self.entities.remove(&id) else {
-            if self.seek.is_some() && !ever_created(&self.slots, id) {
+            if self.is_partial() && !ever_created(&self.slots, id) {
                 // The removal is evidence that the ID existed before the
                 // entry. Later references to it are to a removed entity, and
                 // a pending player ref to it is identified as naming it, so a
@@ -932,8 +945,8 @@ impl World {
     fn indexed_vehicle(&mut self, raw: u16) -> Result<(UnitIndex, Episode, &mut Vehicle), Issue> {
         let index = UnitIndex::new(raw).ok_or(Issue::InvalidUnitIndex)?;
         let id = match self.index_entity(index) {
-            // A seek entry decodes no UnitStorage, so it has no bindings.
-            Err(Issue::UnitIndexUnbound) if self.seek.is_some() => {
+            // Bindings from before a seek entry or a missing part are unknown.
+            Err(Issue::UnitIndexUnbound) if self.is_partial() => {
                 return Err(Issue::UnitIndexBeforeEntry);
             }
             other => other?,
@@ -943,12 +956,9 @@ impl World {
     }
 
     fn vehicle_mut(&mut self, id: EntityId) -> Result<(Episode, &mut Vehicle), Issue> {
+        let partial = self.is_partial();
         let Some(entity) = self.entities.get_mut(&id) else {
-            return Err(entity_issue(entity_gap(
-                &self.slots,
-                self.seek.is_some(),
-                id,
-            )));
+            return Err(entity_issue(entity_gap(&self.slots, partial, id)));
         };
         let unit = entity.vehicle.as_mut().ok_or(Issue::MissingUnitStorage)?;
         Ok((entity.episode, unit))
@@ -994,7 +1004,7 @@ impl World {
                 }
             }
             Err(issue) => {
-                if self.seek.is_some()
+                if self.is_partial()
                     && matches!(issue, Issue::EntityBeforeEntry | Issue::MissingUnitStorage)
                 {
                     if !self.unattached.contains_key(&id) {
@@ -1118,9 +1128,9 @@ fn ever_created(slots: &BTreeMap<u32, SlotHistory>, id: EntityId) -> bool {
         .is_some_and(|s| s.created[generation_word(id)] & generation_bit(id) != 0)
 }
 
-fn entity_gap(slots: &BTreeMap<u32, SlotHistory>, seek: bool, id: EntityId) -> EntityGap {
+fn entity_gap(slots: &BTreeMap<u32, SlotHistory>, partial: bool, id: EntityId) -> EntityGap {
     match slots.get(&id.index()) {
-        None if seek => EntityGap::BeforeEntry,
+        None if partial => EntityGap::BeforeEntry,
         None => EntityGap::NotObserved,
         Some(s) if s.last == id => EntityGap::Removed,
         Some(_) => EntityGap::DifferentGeneration,

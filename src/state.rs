@@ -25,7 +25,7 @@ pub enum Provenance {
 }
 
 /// A value with the packet that supplied it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation<T> {
     pub value: T,
     pub at: PacketProvenance,
@@ -124,10 +124,10 @@ pub enum EntityGap {
     Removed,
     /// The slot's latest entity had another generation.
     DifferentGeneration,
-    /// Seek entry only: no generation of the ECS slot was created or removed
-    /// since the entry. The entity may have been live before the entry, may
-    /// be created later, or may never be replicated. The snapshot does not
-    /// say which.
+    /// After a seek entry or a missing part only: no generation of the ECS slot
+    /// was created or removed since then. The entity may have been live before,
+    /// may be created later, or may never be replicated. The recording does not say
+    /// which.
     BeforeEntry,
 }
 
@@ -567,22 +567,23 @@ pub enum Issue {
     MissingOwner,
     PlayerOwnerDisagrees,
     PlayerCurrentNotConfirmed,
-    /// Seek entry only: a reference to a full ID with no episode since the
-    /// entry ([`EntityGap::BeforeEntry`]).
+    /// After a seek entry or a missing part, as the following ones: a reference to
+    /// a full ID with no episode since then ([`EntityGap::BeforeEntry`]).
     EntityBeforeEntry,
-    /// Seek entry only: an ECS construction or replication block was not
+    /// An ECS construction or replication block was not
     /// decoded. Its template and component definitions may predate the entry,
     /// and the wire distinguishes a definition from a reference only by the
-    /// receiver's registry size, which the snapshot does not carry.
+    /// receiver's registry size, which the snapshot does not carry. After a missing
+    /// part, only templates from before it are decoded.
     EcsRegistryBeforeEntry,
-    /// Seek entry only: a motion sample's unit index has no binding observed
+    /// A motion sample's unit index has no binding observed
     /// since the entry (bindings come from UnitStorage, see
     /// [`Issue::EcsRegistryBeforeEntry`]).
     UnitIndexBeforeEntry,
-    /// Seek entry only: a ground delta's base sequence is not in the history
-    /// accumulated since the entry.
+    /// A ground delta's base sequence is not in the history accumulated since the
+    /// entry.
     GroundBaseBeforeEntry,
-    /// Seek entry only: a full ID that a player reference named without an
+    /// A full ID that a player reference named without an
     /// episode since the entry was created. The reference may name an
     /// entity from before the entry whose ID is now reused, so it is not
     /// bound. Its association keeps the gap from its observation
@@ -622,6 +623,11 @@ pub enum StateScope {
     /// bases from before the entry are absent, so this is never the complete
     /// world at its cutoff. See [`crate::reconstruct_from_seek`].
     SinceSeekEntry { anchor_part: u16 },
+    /// Only what `part` and the packets after it supply, because the links between
+    /// the parts leave one out before it ([`crate::Report::part_gaps`]). Entities,
+    /// vehicles, unit bindings and player references from before it can have
+    /// ended, changed or been reused, so none is kept.
+    SinceMissingPart { part: u16 },
 }
 
 /// Counts over a [`WorldState`].

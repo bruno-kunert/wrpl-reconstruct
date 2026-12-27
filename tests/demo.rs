@@ -51,7 +51,7 @@ fn demo_recording_is_complete_and_consistent() {
 
     let results = report.final_results(&recording).unwrap().unwrap();
     assert!(results.is_final);
-    for (row, player) in results.rows.iter().zip(results.join(&timeline.players)) {
+    for (row, player) in results.rows.iter().zip(results.join(timeline)) {
         let player = &timeline.players[player.unwrap()];
         for stat in [Stat::Score, Stat::Kills, Stat::Deaths, Stat::AiGroundKills] {
             assert_eq!(player.stats.get(&stat), row.values.get(&stat));

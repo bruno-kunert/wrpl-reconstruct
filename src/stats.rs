@@ -7,6 +7,7 @@ use wrpl::recording::{PartSource, Recording};
 use wrpl::reflection::PlayerStat;
 use wrpl::results;
 
+use crate::timeline::{Timeline, TimelineIssue};
 use crate::{PlayerSlot, RecordingError, Report};
 
 /// Limit on [`FinalResults::rows`]. A session has at most 2,047 player slots.
@@ -167,7 +168,8 @@ pub struct FinalResults {
     pub part: u16,
     /// Whether the traversal reached the end of the recording and its last
     /// part carries these results. Otherwise they are an interim snapshot that
-    /// can lack later statistic changes, for example because a part is missing.
+    /// can lack later statistic changes, for example because the last part is
+    /// missing.
     pub is_final: bool,
     pub rows: Vec<ResultRow>,
     /// Rows beyond [`MAX_RESULT_ROWS`], which are not kept.
@@ -227,7 +229,7 @@ impl Report {
             .collect();
         Ok(Some(FinalResults {
             part: last.part,
-            is_final: last.from_last_visited_part && self.reached_end(),
+            is_final: last.from_last_visited_part && self.tail_is_complete(),
             rows,
             omitted_rows: players.count(),
         }))
@@ -235,13 +237,21 @@ impl Report {
 }
 
 impl FinalResults {
-    /// The index in `players` of each row's record, in row order: the unique
-    /// record (current or displaced) of the row's positive account ID. Names,
-    /// slots and nonpositive IDs are never used.
-    pub fn join(&self, players: &[PlayerRecord]) -> Vec<Option<usize>> {
+    /// The index in [`Timeline::players`] of each row's record, in row order: the
+    /// unique record (current or displaced) of the row's positive account ID.
+    /// Names, slots and nonpositive IDs are never used. If a record is omitted
+    /// ([`TimelineIssue::PlayerRecordOmitted`]), it could be another one of any
+    /// account, so none is unique.
+    pub fn join(&self, timeline: &Timeline) -> Vec<Option<usize>> {
+        if timeline
+            .issues
+            .contains_key(&TimelineIssue::PlayerRecordOmitted)
+        {
+            return vec![None; self.rows.len()];
+        }
         // `None` for an account with several records.
         let mut accounts = HashMap::<i64, Option<usize>>::new();
-        for (i, player) in players.iter().enumerate() {
+        for (i, player) in timeline.players.iter().enumerate() {
             if let Some(id) = player.account_id.filter(|&id| id > 0) {
                 accounts
                     .entry(id)

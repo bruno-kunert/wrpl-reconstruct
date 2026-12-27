@@ -34,9 +34,10 @@ pub(crate) struct Decoder {
     classes: Option<ecs::MessageClasses>,
     scratch: Vec<u8>,
     ground: Resolver,
-    /// Entered at a seek snapshot: the registry is not used, because its
-    /// definitions may predate the entry.
-    seek: bool,
+    /// Set after a seek entry or a missing part, whose template definitions are
+    /// unknown: the number of templates before it. Only those are used, because a
+    /// definition differs from a reference only by the size of the registry.
+    known_templates: Option<usize>,
 }
 
 impl Decoder {
@@ -48,8 +49,15 @@ impl Decoder {
             classes: None,
             scratch: Vec::new(),
             ground: Resolver::new(&limits),
-            seek,
+            known_templates: seek.then_some(0),
         })
+    }
+
+    /// Called before the first part after a missing one.
+    pub(crate) fn enter_after_gap(&mut self) {
+        let templates = self.registry.template_slots();
+        self.known_templates.get_or_insert(templates);
+        self.ground = Resolver::new(&self.limits);
     }
 
     // Called in playback order. A seek snapshot is never inserted into an
@@ -135,7 +143,10 @@ impl Decoder {
                         return Ok(());
                     };
                     let created = world.create(entry.entity, at)?;
-                    if self.seek {
+                    if let Some(known) = self.known_templates
+                        && let Ok(template) = entry.block.reader().var_u16()
+                        && usize::from(template) >= known
+                    {
                         world.issue(Issue::EcsRegistryBeforeEntry, at);
                         continue;
                     }
@@ -172,7 +183,7 @@ impl Decoder {
                         return Ok(());
                     };
                     world.ecs_reference(entry.entity, at);
-                    if self.seek {
+                    if self.known_templates == Some(0) {
                         world.issue(Issue::EcsRegistryBeforeEntry, at);
                         continue;
                     }
@@ -222,11 +233,9 @@ impl Decoder {
             return Ok(());
         }
         match envelope.decode_for_format(self.format) {
-            Ok(Some(Message::GroundSync(sync))) => {
-                apply_ground(sync, &mut self.ground, Stream::F074, self.seek, at, world)
-            }
+            Ok(Some(Message::GroundSync(sync))) => self.apply_ground(sync, Stream::F074, at, world),
             Ok(Some(Message::ClientGroundSync(sync))) => {
-                apply_ground(sync, &mut self.ground, Stream::F073, self.seek, at, world)
+                self.apply_ground(sync, Stream::F073, at, world)
             }
             Ok(Some(Message::Reflectables(reflectables))) => {
                 self.apply_reflectables(reflectables, at, world)
@@ -356,6 +365,17 @@ impl Decoder {
         };
         world.gameplay(kind, payload, at);
         Ok(())
+    }
+
+    fn apply_ground(
+        &mut self,
+        sync: GroundSync<'_>,
+        stream: Stream,
+        at: PacketProvenance,
+        world: &mut World,
+    ) -> Result<()> {
+        let partial = self.known_templates.is_some();
+        apply_ground(sync, &mut self.ground, stream, partial, at, world)
     }
 
     fn apply_reflectables(
@@ -623,7 +643,7 @@ fn apply_ground(
     sync: GroundSync<'_>,
     resolver: &mut Resolver,
     stream: Stream,
-    seek: bool,
+    partial: bool,
     at: PacketProvenance,
     world: &mut World,
 ) -> Result<()> {
@@ -650,7 +670,7 @@ fn apply_ground(
             }
             Resolution::MissingBase { .. } => {
                 world.issue(
-                    if seek {
+                    if partial {
                         Issue::GroundBaseBeforeEntry
                     } else {
                         Issue::MissingGroundBase

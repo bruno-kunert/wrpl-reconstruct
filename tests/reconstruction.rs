@@ -1864,6 +1864,133 @@ fn two_parts(format: u32) -> [Vec<u8>; 2] {
 }
 
 #[test]
+fn nothing_from_before_a_missing_part_is_live_after_it() {
+    for format in [FORMAT_18C2D, FORMAT_18C37] {
+        use PacketType::{AircraftSmall, Ecs, Mpi};
+        let [a, b, c] = [9, 10, 11].map(|i| EntityId(i << 10));
+        let raw = motion();
+        let of = |recorder: i32, to: u16| {
+            let first = vec![
+                (Ecs, Some(10), create(a, true, 6, 3, 0)),
+                (Mpi, Some(20), owned(3, a)),
+                (Mpi, Some(30), ground(format, id::GROUND_SYNC, 80, 0, &raw)),
+                next(to),
+            ];
+            let after = vec![
+                (PacketType::ReplayHeaderInfo, None, class_sync()),
+                (AircraftSmall, Some(1000), aircraft(format, 6)),
+                (Mpi, Some(1000), status(a, 2)),
+                (
+                    Mpi,
+                    Some(1000),
+                    ground(format, id::GROUND_SYNC, 81, 1, &zero_delta(&raw)),
+                ),
+                // The ID can belong to another vehicle now.
+                (Ecs, Some(1010), create(a, false, 6, 4, 0)),
+                (AircraftSmall, Some(1020), aircraft(format, 6)),
+                // A template that the missing part can have defined.
+                (
+                    Ecs,
+                    Some(1030),
+                    create_projectile(b, true, &rocket(a, 19, true, [0.0; 3], 1.0)),
+                ),
+                (Ecs, Some(1040), destroy(c)),
+                end(1050),
+            ];
+            let parts = [
+                part(format, 0, recorder, first),
+                part(format, to, recorder, after),
+            ];
+            let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+            let options = Options {
+                snapshot_times_ms: vec![20, 30, 999, 1000, 1050],
+                max_track_points: 100,
+                ..Options::default()
+            };
+            reconstruct(&recording.unwrap(), options).unwrap()
+        };
+        for (recorder, to) in [(SERVER_PLAYER_NO, 1), (5, 1)] {
+            let whole = of(recorder, to);
+            assert!(whole.reached_end() && whole.part_gaps.is_empty());
+            assert_eq!(
+                whole.snapshot(999).unwrap().status,
+                CutoffStatus::ObservedPrefix
+            );
+            assert_eq!(whole.final_state.summary.scope, StateScope::FromStart);
+            assert_eq!(whole.tracks[0].points.len(), 2);
+            assert_eq!(
+                whole.coverage.issues[&Issue::DuplicateEntityCreation].count,
+                1
+            );
+        }
+        for (recorder, to) in [(SERVER_PLAYER_NO, 3), (SERVER_PLAYER_NO, 7), (5, 2), (5, 7)] {
+            let report = of(recorder, to);
+            assert!(!report.is_clean() && !report.reached_end());
+            assert_eq!(report.part_gaps.len(), 1);
+            let state = |ms| report.snapshot(ms).unwrap().state.as_ref().unwrap();
+            for before in [20, 30] {
+                assert_eq!(state(before).summary.scope, StateScope::FromStart);
+                assert_eq!(state(before).summary.resolved_associations, 1);
+            }
+            let between = report.snapshot(999).unwrap();
+            assert_eq!(between.status, CutoffStatus::MissingPart);
+            assert!(between.state.is_none());
+            let after = state(1000);
+            let scope = StateScope::SinceMissingPart { part: to };
+            assert_eq!(after.summary.scope, scope);
+            assert_eq!((after.summary.live_entities, after.players.len()), (0, 0));
+            assert_eq!(after.unattached[0].entity, a);
+            let issues = &report.coverage.issues;
+            for issue in [
+                Issue::UnitIndexBeforeEntry,
+                Issue::EntityBeforeEntry,
+                Issue::GroundBaseBeforeEntry,
+                Issue::EcsRegistryBeforeEntry,
+            ] {
+                assert_eq!(issues[&issue].count, 1, "{issue:?}");
+            }
+            assert_eq!(report.coverage.metrics[&Metric::PreEntryEntityRemoved], 1);
+            // The second creation is another vehicle, not a duplicate.
+            assert!(!issues.contains_key(&Issue::DuplicateEntityCreation));
+            let owners = report.vehicles.iter().map(|v| v.owner_slot);
+            assert_eq!(owners.collect::<Vec<_>>(), [Some(3), Some(4)]);
+            assert_eq!(report.tracks.len(), 1);
+            assert_eq!(report.tracks[0].episode, report.vehicles[1].episode);
+        }
+    }
+}
+
+#[test]
+fn an_empty_part_between_two_gaps_leaves_both_open() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    for format in [FORMAT_18C2D, FORMAT_18C37] {
+        let parts = [
+            (0, vec![head(20), next(3)]),
+            (3, vec![next(7)]),
+            (7, vec![head(1000), end(2000)]),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+        let options = Options {
+            snapshot_times_ms: vec![20, 500, 1000],
+            ..Options::default()
+        };
+        let report = reconstruct(&recording.unwrap(), options).unwrap();
+        let gaps = report.part_gaps.iter().map(|g| (g.last_ms, g.next_ms));
+        assert_eq!(gaps.collect::<Vec<_>>(), [(Some(20), Some(1000)); 2]);
+        let status = report.snapshots.iter().map(|s| s.status);
+        assert_eq!(
+            status.collect::<Vec<_>>(),
+            [
+                CutoffStatus::ObservedPrefix,
+                CutoffStatus::MissingPart,
+                CutoffStatus::ObservedPrefix,
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_cut_off_part_is_named_and_never_passes_as_complete() {
     for format in [FORMAT_18C2D, FORMAT_18C37] {
         let [p0, p1] = two_parts(format);

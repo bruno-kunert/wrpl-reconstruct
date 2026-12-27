@@ -273,15 +273,16 @@ pub enum GameplayKind {
     },
     UnitRespawned(UnitRespawn),
     Chat(Chat),
-    /// The recorded name of a slot was first observed or changed. It holds for
-    /// the slot's later entries until the next one. Names are display data and
-    /// need not be UTF-8. An empty name was recorded as empty. After a
-    /// replacement, the slot's next vehicle reference is an entry even when it
-    /// repeats the previous account's.
+    /// The recorded name of a slot was first observed or changed, or is recorded
+    /// again after a missing part. It holds for the slot's later entries until the
+    /// next one. Names are display data and need not be UTF-8. An empty name was
+    /// recorded as empty. After a replacement, the slot's next vehicle reference is
+    /// an entry even when it repeats the previous account's.
     PlayerIdentified {
         slot: PlayerSlot,
         name: Box<[u8]>,
-        /// Another account than before holds the slot.
+        /// Another account than before holds the slot, or the one before a missing
+        /// part is not known.
         replaced: bool,
     },
     /// `0xF04B`: an empty death notification for the recipient. An aircraft
@@ -291,8 +292,9 @@ pub enum GameplayKind {
     },
     /// Reconstructed from two compact health snapshots.
     DamageChanged(DamageChange),
-    /// Reconstructed from two statistic snapshots of the same account at
-    /// the same slot.
+    /// Reconstructed from two statistic snapshots of the same account at the same
+    /// slot. After a missing part, until the account is recorded again, only the
+    /// slot is known to be the same.
     StatChanged {
         slot: PlayerSlot,
         stat: Stat,
@@ -470,7 +472,7 @@ pub enum TimelineIssue {
     /// neither compared nor kept.
     DamageWithoutEpisode,
     /// A displaced player record beyond the timeline event budget was not
-    /// kept.
+    /// kept. Its account is unknown, so no results row joins a record.
     PlayerRecordOmitted,
     /// A gameplay message exceeded a parser limit and was skipped. The
     /// timeline never fails a reconstruction that succeeds without it.
@@ -495,6 +497,8 @@ pub struct Timeline {
     /// In application order. An entry's clock may be absent or regress.
     pub events: Vec<GameplayEvent>,
     pub omitted_events: u64,
+    /// The packet of the first omitted entry. All later ones are omitted too.
+    pub ended: Option<PacketProvenance>,
     pub issues: BTreeMap<TimelineIssue, u64>,
     /// Current and displaced records, ordered by slot then observation.
     pub players: Vec<PlayerRecord>,
@@ -530,15 +534,19 @@ pub(crate) struct TimelineState {
     pub(crate) max_events: usize,
     pub(crate) timeline: Timeline,
     pub(crate) damage: BTreeMap<EntityId, DamageBaseline>,
+    /// A part was missing.
+    pub(crate) after_gap: bool,
+    /// Slots whose account was recorded since the last missing part.
+    pub(crate) confirmed: BTreeSet<PlayerSlot>,
+    /// Statistics of the other slots since then. They can belong to another account
+    /// than their record.
+    pub(crate) since_gap: BTreeMap<PlayerSlot, BTreeMap<Stat, i32>>,
     /// Levels held by `damage`, bounded by [`DAMAGE_BASELINE_PARTS`].
     pub(crate) damage_parts: usize,
     /// Part changes held by the entries, bounded by [`PART_CHANGES`].
     pub(crate) part_changes: usize,
     /// Text held by the entries, bounded by [`TEXT_BYTES`].
     pub(crate) text_bytes: usize,
-    /// An entry was omitted. Later ones are as well, so that the entries are a
-    /// complete prefix.
-    pub(crate) ended: bool,
     /// Slots without a reference since another account took them.
     pub(crate) replaced: BTreeSet<PlayerSlot>,
     /// Observed messages at the current packet clock, for repeats.
@@ -567,7 +575,7 @@ impl TimelineState {
         repeat_of: Option<u64>,
     ) {
         let text_bytes = self.text_bytes + kind.text_bytes();
-        if !self.ended && self.timeline.events.len() < self.max_events {
+        if self.timeline.ended.is_none() && self.timeline.events.len() < self.max_events {
             if text_bytes <= TEXT_BYTES {
                 self.text_bytes = text_bytes;
                 self.timeline.events.push(GameplayEvent {
@@ -580,7 +588,7 @@ impl TimelineState {
             }
             self.issue(TimelineIssue::TextBudget);
         }
-        self.ended = true;
+        self.timeline.ended.get_or_insert(at);
         self.timeline.omitted_events = self.timeline.omitted_events.saturating_add(1);
     }
 
@@ -617,7 +625,7 @@ impl TimelineState {
 
     /// Charges the part changes of one entry.
     pub(crate) fn keep_parts(&mut self, parts: Vec<PartChange>) -> Box<[PartChange]> {
-        if self.ended || self.timeline.events.len() >= self.max_events {
+        if self.timeline.ended.is_some() || self.timeline.events.len() >= self.max_events {
             return Box::default();
         }
         if self.part_changes + parts.len() > PART_CHANGES {
@@ -643,18 +651,25 @@ impl TimelineState {
         values: impl IntoIterator<Item = (Stat, i32)>,
         at: PacketProvenance,
     ) {
-        let record = self
-            .players
-            .entry(slot)
-            .or_insert_with(|| PlayerRecord::new(slot));
         let mut changes = Vec::new();
-        for (stat, after) in values {
-            if let Some(before) = record.stats.insert(stat, after)
-                && before != after
-            {
-                changes.push((stat, before, after));
+        if self.is_unconfirmed(slot) {
+            self.record(slot);
+            let known = self.since_gap.entry(slot).or_default();
+            for (stat, after) in values {
+                changes.extend(
+                    known
+                        .insert(stat, after)
+                        .map(|before| (stat, before, after)),
+                );
+            }
+        } else {
+            let record = self.record(slot);
+            for (stat, after) in values {
+                let before = record.stats.insert(stat, after);
+                changes.extend(before.map(|before| (stat, before, after)));
             }
         }
+        changes.retain(|&(_, before, after)| before != after);
         for (stat, before, after) in changes {
             self.push(
                 at,
@@ -669,6 +684,31 @@ impl TimelineState {
         }
     }
 
+    /// After a missing part, damage has no baseline and each slot can have another
+    /// account.
+    pub(crate) fn lose(&mut self) {
+        self.damage.clear();
+        self.damage_parts = 0;
+        self.window.clear();
+        self.window_bytes = 0;
+        self.after_gap = true;
+        self.confirmed.clear();
+        self.since_gap.clear();
+    }
+
+    /// Whether the account of a slot was not recorded since the last missing part.
+    fn is_unconfirmed(&self, slot: PlayerSlot) -> bool {
+        self.after_gap && !self.confirmed.contains(&slot)
+    }
+
+    /// The record of a slot. While the account is not confirmed, a new one stays
+    /// empty.
+    fn record(&mut self, slot: PlayerSlot) -> &mut PlayerRecord {
+        self.players
+            .entry(slot)
+            .or_insert_with(|| PlayerRecord::new(slot))
+    }
+
     /// Records a slot's account and an entry when its name or holder changes.
     pub(crate) fn identity(
         &mut self,
@@ -677,11 +717,14 @@ impl TimelineState {
         name: &[u8],
         at: PacketProvenance,
     ) {
-        let replaced = self.account(slot, account);
-        let Some(record) = self.players.get_mut(&slot) else {
-            return;
-        };
-        if !replaced && record.name.as_deref() == Some(name) {
+        let unconfirmed = self.is_unconfirmed(slot);
+        self.since_gap.remove(&slot);
+        if self.after_gap {
+            self.confirmed.insert(slot);
+        }
+        let replaced = self.account(slot, account, unconfirmed);
+        let record = self.record(slot);
+        if !replaced && !unconfirmed && record.name.as_deref() == Some(name) {
             return;
         }
         record.name = Some(name.into());
@@ -698,19 +741,22 @@ impl TimelineState {
 
     /// A new account at a slot displaces the previous record and its
     /// statistic baseline. Displaced records share the event budget. Returns
-    /// whether another account held the slot before.
-    fn account(&mut self, slot: PlayerSlot, account: i64) -> bool {
+    /// whether another account held the slot before. Values recorded without an
+    /// account are those of another one if a part was missing since
+    /// (`unconfirmed`).
+    fn account(&mut self, slot: PlayerSlot, account: i64, unconfirmed: bool) -> bool {
         let record = self
             .players
             .entry(slot)
             .or_insert_with(|| PlayerRecord::new(slot));
+        let is_empty = record.team.is_none() && record.name.is_none() && record.stats.is_empty();
         match record.account_id {
             Some(a) if a == account => false,
-            None => {
+            None if is_empty || !unconfirmed => {
                 record.account_id = Some(account);
                 false
             }
-            Some(_) => {
+            _ => {
                 let mut old = std::mem::replace(
                     record,
                     PlayerRecord {
@@ -732,9 +778,10 @@ impl TimelineState {
     }
 
     pub(crate) fn team(&mut self, slot: PlayerSlot, team: u8) {
-        self.players
-            .entry(slot)
-            .or_insert_with(|| PlayerRecord::new(slot))
-            .team = Some(team);
+        let unconfirmed = self.is_unconfirmed(slot);
+        let record = self.record(slot);
+        if !unconfirmed {
+            record.team = Some(team);
+        }
     }
 }

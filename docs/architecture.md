@@ -20,7 +20,7 @@ One pass feeds everything. Packets go through `decode` in chronological order. `
 - A reference resolves at its own packet and is never resolved again later. The only exception is a pending player reference, which binds to the first creation of exactly its ID.
 - Output does not depend on the order in which parts are supplied.
 - A capped list is a complete prefix. What follows is counted.
-- Decoder context never crosses a missing part.
+- No identity crosses a missing part. Of the decoder context, only ECS templates from before it are still used.
 - The timeline never makes a reconstruction fail.
 
 The tests share `tests/support`, which builds synthetic recordings. The `demo_recording` example uses it as well.
