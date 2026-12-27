@@ -390,6 +390,7 @@ fn write_summary(out: &mut impl Write, state: &Summary) -> io::Result<()> {
         StateScope::SinceMissingPart { part } => {
             write!(out, " scope=since_part_after_missing:{part}")?;
         }
+        other => write!(out, " scope={other:?}")?,
     }
     write!(out, " through_ms=")?;
     match state.through_ms {

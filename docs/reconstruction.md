@@ -64,7 +64,7 @@ Packed ground positions lack the height datum of the level. `PositionFrame::Datu
 
 ## Gameplay timeline
 
-Entries are recorded messages, lifecycle and reference changes, or differences between two snapshots. They are in packet order and never linked to each other. A kill, a death and a counter change stay separate entries.
+Entries are recorded messages, lifecycle and reference changes, or differences between two snapshots. They are in packet order and not linked to each other here. A kill, a death and a counter change stay separate entries. [Weapons and projectiles](combat.md) and [player histories](player-history.md) describe the links that records support.
 
 `GameplayEvent::repeat_of` marks an identical message at the same packet clock. Repeats are kept.
 
@@ -104,9 +104,9 @@ Use the final statistics for scores and player deaths. No count gives a complete
 
 ## Statistics and results
 
-`PlayerRecord` holds the latest recorded counters of one account at one slot. `Report::final_results` reads the results section of the last visited part that has one. Results of earlier parts are neither read nor checked. `FinalResults::join` finds the record of each row, only by a unique positive account ID. If a replaced record was not kept (`TimelineIssue::PlayerRecordOmitted`), no account is known to be unique and no row is joined.
+`PlayerRecord` holds the latest recorded counters of one account at one slot, with the first and latest packet of each. [`Player::statistic`](player-history.md) gives the values over time. `Report::final_results` reads the results section of the last visited part that has one. Results of earlier parts are neither read nor checked. `FinalResults::join` finds the record of each row, only by a unique positive account ID. If a replaced record was not kept (`TimelineIssue::PlayerRecordOmitted`), no account is known to be unique and no row is joined.
 
-`FinalResults::is_final` is false when the results come from an earlier part or the recording is incomplete. They are then an earlier snapshot.
+`FinalResults::is_final` is false when the results come from an earlier part or the recording is incomplete. They are then an earlier snapshot. `FinalResults::status` is the result of the recorder's team in client recordings. In server recordings it says nothing about the teams. See [the result of a match](mission.md#result).
 
 ## Incomplete recordings
 
@@ -139,4 +139,4 @@ No available recording has such a gap. Synthetic tests cover it for both formats
 
 ### Seek entry
 
-Server recordings contain seek snapshots. `reconstruct_from_seek` starts at one of them. The snapshot holds player references and reflected unit states, but no entities, vehicles or motion. The report is always partial and each summary carries `StateScope::SinceSeekEntry`. Use it to inspect a snapshot, not to get a world state.
+Server recordings contain seek snapshots. `reconstruct_from_seek` starts at one of them. The snapshot holds player references, reflected unit states and the state of the mission, but no entities, vehicles or motion. Weapon observations and projectiles therefore belong to no vehicle. The report is always partial and each summary carries `StateScope::SinceSeekEntry`. Use it to inspect a snapshot, not to get a world state.

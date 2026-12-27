@@ -2,13 +2,20 @@ use std::cmp::Ordering;
 
 use wrpl::damage_model::PartHp;
 use wrpl::ground_sync::{self, GroundSync, Position, Resolution, Resolver, Stream};
+use wrpl::hit_camera::ProjectileProps;
 use wrpl::mpi::{self, Message, id};
 use wrpl::recording::{PacketProvenance, RecordingPacket};
 use wrpl::reflection::{self, Reflection, VarValue};
+use wrpl::replica::{self, RecordBody};
 use wrpl::{Error, Limits, PacketType, Result, aircraft, ecs, payload, version};
 
+use crate::mission::{
+    AirfieldPlace, Area, AreaShape, ObjectiveClass, ObjectiveKind, State as Mission, Team, Value,
+};
+use crate::projectiles::{self, ProjectileClass};
 use crate::stats::Stat;
 use crate::timeline::{self, GameplayKind, TimelineIssue, TimelineState};
+use crate::weapons::{self, Firing, Trigger, View, WeaponNumber, WeaponPosition};
 use crate::world::{World, part_change};
 use crate::{
     AircraftState, GroundSource, GroundState, Issue, Metric, Motion, PlayerSlot, Provenance,
@@ -25,6 +32,25 @@ mod var {
     pub(super) const OWNED_UNIT_REF: u16 = 34;
     pub(super) const ROUND_SCORE: u16 = 38;
     pub(super) const PLAYER_STAT: u16 = 39;
+    /// Category 11, index 1.
+    pub(super) const SESSION_STATE: u16 = 4;
+    /// Category 11, index 4.
+    pub(super) const TIME_LEFT: u16 = 6;
+    /// Category 15.
+    pub(super) const ZONE_SCORE: u16 = 2;
+    pub(super) const TICKETS: u16 = 3;
+    pub(super) const TEAM_SCORE: u16 = 7;
+    /// Category 5.
+    pub(super) const ZONE_ARMY: u16 = 2;
+    pub(super) const ZONE_FLAGS: u16 = 3;
+    /// Category 5, by type of the zone.
+    pub(super) const PROGRESS_OR_INTEGRITY: u16 = 67;
+    pub(super) const CAPTURING_TEAM: u16 = 68;
+    /// Category 6.
+    pub(super) const AIRFIELD_ARMY: u16 = 2;
+    pub(super) const AIRFIELD_ACTIVE: u16 = 4;
+    /// Category 8.
+    pub(super) const TASK_STATUS: u16 = 2;
 }
 
 pub(crate) struct Decoder {
@@ -133,6 +159,12 @@ impl Decoder {
                         if world.timeline_enabled() {
                             apply_ecs_message(self.format, class, &message, at, world);
                         }
+                        if world.weapons.is_some() {
+                            apply_bullet_or_launch(self.format, class, &message, at, world);
+                        }
+                        if let Some(projectiles) = &mut world.projectiles {
+                            apply_projectile_message(self.format, class, &message, at, projectiles);
+                        }
                     }
                     None => world.issue(Issue::EcsDecode, at),
                 }
@@ -169,6 +201,7 @@ impl Decoder {
                     if apply_components(
                         components.by_ref().map(|value| value.map(|v| v.value)),
                         entry.entity,
+                        true,
                         at,
                         world,
                     )? {
@@ -191,6 +224,7 @@ impl Decoder {
                     if apply_components(
                         changes.by_ref().map(|value| value.map(|v| v.value)),
                         entry.entity,
+                        false,
                         at,
                         world,
                     )? {
@@ -219,6 +253,18 @@ impl Decoder {
         };
         if world.timeline_enabled() && is_gameplay(&envelope) {
             return self.apply_gameplay(&envelope, bytes, at, world);
+        }
+        if world.weapons.is_some() && is_weapon_message(&envelope) {
+            apply_weapon_message(self.format, &envelope, at, world);
+            return Ok(());
+        }
+        if world.mission.is_some() && is_mission(&envelope) {
+            self.apply_mission(&envelope, at, world);
+            return Ok(());
+        }
+        if world.projectiles.is_some() && is_projectile_message(&envelope) {
+            apply_projectile_mpi(self.format, &envelope, at, world);
+            return Ok(());
         }
         if envelope.object.raw != mpi::GAME_OBJECT
             || !matches!(
@@ -403,6 +449,17 @@ impl Decoder {
             };
             let oid = object.object;
             let category = oid.category();
+            if let Some(mission) = &mut world.mission
+                && matches!(category, 5 | 6 | 8 | 11 | 15)
+            {
+                match object.vars() {
+                    Ok(vars) => {
+                        apply_mission_vars(self.format, category, oid.index(), &vars, at, mission);
+                    }
+                    Err(_) => mission.error(),
+                }
+                continue;
+            }
             let id = match category {
                 0 | 1 => var::UNIT_STATE,
                 14 => var::OWNED_UNIT_REF,
@@ -439,6 +496,48 @@ impl Decoder {
         Ok(())
     }
 
+    /// Definitions of objectives, and the messages without a body.
+    fn apply_mission(
+        &mut self,
+        envelope: &mpi::Envelope<'_>,
+        at: PacketProvenance,
+        world: &mut World,
+    ) {
+        let Some(mission) = &mut world.mission else {
+            return;
+        };
+        let replicas = match envelope.decode_for_format(self.format) {
+            Ok(Some(Message::FadeToDebriefing)) => return mission.debriefing(at),
+            Ok(Some(Message::CaptureZoneReset)) => {
+                return mission.zone_reset(envelope.object.index(), at);
+            }
+            Ok(Some(Message::Replicas(replicas))) => replicas,
+            // The parser has no evidence for the reset in `0x18C37`.
+            Ok(None) => return,
+            _ => return mission.error(),
+        };
+        let Ok(data) = replicas.data_into(&mut self.scratch, &self.limits) else {
+            return mission.error();
+        };
+        let Ok(records) = replica::records_for_format(data, replicas.count, self.format) else {
+            return mission.error();
+        };
+        for record in records {
+            match record {
+                // Nothing behind an unknown class can be read.
+                Ok(record) if matches!(record.body, RecordBody::Unsupported(_)) => {
+                    return mission.error();
+                }
+                Ok(record) => {
+                    if apply_definition(&record, at, mission).is_none() {
+                        mission.error();
+                    }
+                }
+                Err(_) => return mission.error(),
+            }
+        }
+    }
+
     fn apply_aircraft(&self, bytes: &[u8], at: PacketProvenance, world: &mut World) -> Result<()> {
         let units = aircraft::decode_for_format(bytes, self.format);
         let Some(mut units) = recover(units, Issue::AircraftDecode, at, world)? else {
@@ -450,6 +549,7 @@ impl Decoder {
             };
             world.note(Metric::Type2Record);
             if let Some(body) = unit.body {
+                apply_targets(unit.id, &body.targets, Provenance::Observed, at, world);
                 let motion = Motion::Aircraft(AircraftState {
                     position: body.position,
                     orientation: body.orientation,
@@ -466,6 +566,204 @@ impl Decoder {
             world.issue(Issue::AircraftDecode, at);
         }
         Ok(())
+    }
+}
+
+/// Messages of [`crate::mission`] besides the reflected variables.
+fn is_mission(envelope: &mpi::Envelope<'_>) -> bool {
+    match envelope.message {
+        id::REPLICAS | id::FADE_TO_DEBRIEFING => envelope.object.raw == mpi::GAME_OBJECT,
+        id::CAPTURE_ZONE_RESET => envelope.object.category() == 5,
+        _ => false,
+    }
+}
+
+/// One replica, if it defines an objective or an area. `None` if a field that is
+/// needed does not decode.
+fn apply_definition(
+    record: &replica::Record<'_>,
+    at: PacketProvenance,
+    mission: &mut Mission,
+) -> Option<()> {
+    use replica::FieldValue as F;
+    let class = record.class_name().unwrap_or_default();
+    let zone = record.mission_zone();
+    if zone.is_none() && !matches!(class, "Airfield" | "MissionArea" | "MissionObjective") {
+        return Some(());
+    }
+    let RecordBody::Containers(containers) = &record.body else {
+        return None;
+    };
+    let field = |container: usize, id: u16| {
+        let bits = containers.get(container)?.get(id)?;
+        record.field_coder(container, id)?.read(bits)
+    };
+    let byte = |container, id| match field(container, id)? {
+        F::U8(value) => Some(value),
+        _ => None,
+    };
+    let word = |id| match field(0, id)? {
+        F::U16(value) => Some(value),
+        _ => None,
+    };
+    let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
+    let point = |id| match field(0, id)? {
+        F::Point3(value) if finite(&value) => Some(value),
+        _ => None,
+    };
+    let text = |id| match field(0, id)? {
+        F::String(value) => Some(Box::<[u8]>::from(value)),
+        _ => None,
+    };
+    if let Some(zone) = zone {
+        let area = mission.zone_area(word(3)?);
+        let mut values = vec![
+            Value::Owner((byte(0, 2)? as i8).into()),
+            Value::Flags(word(4)?),
+        ];
+        let kind = match zone.zone_type {
+            0 => ObjectiveKind::BombingZone(area),
+            1 => {
+                values.push(Value::Progress(byte(1, 2)? as i8));
+                values.push(Value::Capturing(byte(1, 3)? as i8));
+                ObjectiveKind::CaptureZone(area)
+            }
+            _ => ObjectiveKind::OtherZone(record.class_name()?, area),
+        };
+        mission.define(ObjectiveClass::Zone, zone.zone_id.into(), kind, values, at);
+        return Some(());
+    }
+    match class {
+        "MissionArea" => {
+            let m = match field(0, 5)? {
+                F::Matrix(m) if finite(&m) => m,
+                _ => return None,
+            };
+            let column = |i: usize| [m[3 * i], m[3 * i + 1], m[3 * i + 2]];
+            let shape = AreaShape::from_wire(byte(0, 3)?);
+            let mut corners = Box::<[[f32; 3]]>::default();
+            if shape == AreaShape::Polygon {
+                let F::Point3List(points) = field(0, 8)? else {
+                    return None;
+                };
+                corners = points.items().collect();
+                if corners.is_empty() || !finite(corners.as_flattened()) {
+                    return None;
+                }
+            }
+            let area = Area {
+                shape,
+                axes: [column(0), column(1), column(2)],
+                center: column(3),
+                corners,
+            };
+            mission.area(word(2)?, area, at);
+        }
+        "Airfield" => {
+            let (place, army) = match byte(0, 1)? {
+                0 => match field(0, 3)? {
+                    F::Entity(entity) => (AirfieldPlace::Unit(entity), None),
+                    _ => return None,
+                },
+                1 => (AirfieldPlace::Runway([point(12)?, point(13)?]), byte(0, 16)),
+                2 => (AirfieldPlace::Areas, byte(0, 11)),
+                _ => return None,
+            };
+            let name = text(14).filter(|name| !name.is_empty());
+            let kind = ObjectiveKind::Airfield { name, place };
+            let army = army.map(|army| Value::Owner((army as i8).into()));
+            mission.define(ObjectiveClass::Airfield, word(2)?, kind, army, at);
+        }
+        _ => {
+            let kind = ObjectiveKind::Task {
+                name: text(4)?,
+                // The game's constructor value for none.
+                time_limit_seconds: word(5).filter(|&limit| limit != u16::MAX),
+            };
+            let status = Value::Status((byte(0, 3)? as i8).into());
+            mission.define(ObjectiveClass::Task, byte(0, 1)?.into(), kind, [status], at);
+        }
+    }
+    Some(())
+}
+
+/// Reflected variables of the mission, its teams and objectives.
+fn apply_mission_vars(
+    format: u32,
+    category: u8,
+    index: u16,
+    vars: &ecs::IdFields<'_>,
+    at: PacketProvenance,
+    mission: &mut Mission,
+) {
+    use ObjectiveClass::{Airfield, Task, Zone};
+    use VarValue as V;
+    let ids: &[u16] = match (category, index) {
+        (5, _) => &[
+            var::ZONE_ARMY,
+            var::ZONE_FLAGS,
+            var::PROGRESS_OR_INTEGRITY,
+            var::CAPTURING_TEAM,
+        ],
+        (6, _) => &[var::AIRFIELD_ARMY, var::AIRFIELD_ACTIVE],
+        (8, _) => &[var::TASK_STATUS],
+        (11, 1) => &[var::SESSION_STATE],
+        (11, 4) => &[var::TIME_LEFT],
+        (15, 1 | 2) => &[var::TICKETS, var::ZONE_SCORE, var::TEAM_SCORE],
+        _ => return,
+    };
+    let zone_type = match category {
+        5 => reflection::zone_subclass_type(vars, mission.zone_type(index)),
+        _ => None,
+    };
+    for &id in ids {
+        let Some(bits) = vars.get(id) else {
+            continue;
+        };
+        let of_zone = category == 5 && id >= var::PROGRESS_OR_INTEGRITY;
+        let def = match (category, zone_type) {
+            // Settings of the other zones.
+            (5, Some(2..)) if of_zone => continue,
+            (5, Some(kind)) if of_zone => {
+                reflection::zone_subclass_var_for_format(format, kind, id)
+            }
+            // Of a zone whose type has no such variable, or is not known.
+            (5, None) if of_zone => {
+                mission.untyped(index);
+                continue;
+            }
+            (11 | 15, _) => reflection::indexed_var_for_format(format, category, index, id),
+            _ => reflection::object_var_for_format(format, category, id),
+        };
+        let team = Team(index as u8);
+        match (category, id, def.and_then(|def| def.read(bits))) {
+            (5, var::ZONE_ARMY, Some(V::I8(army))) => {
+                mission.value(Zone, index, Value::Owner(army.into()), at);
+            }
+            (5, var::ZONE_FLAGS, Some(V::I16(bits))) => {
+                mission.value(Zone, index, Value::Flags(bits as u16), at);
+            }
+            (5, _, Some(V::F32(share))) => mission.value(Zone, index, Value::Integrity(share), at),
+            (5, var::PROGRESS_OR_INTEGRITY, Some(V::I8(percent))) => {
+                mission.value(Zone, index, Value::Progress(percent), at);
+            }
+            (5, _, Some(V::I8(team))) => mission.value(Zone, index, Value::Capturing(team), at),
+            (6, _, Some(V::U8(army))) => {
+                mission.value(Airfield, index, Value::Owner((army as i8).into()), at);
+            }
+            (6, _, Some(V::Bool(active))) => {
+                mission.value(Airfield, index, Value::Active(active), at);
+            }
+            (8, _, Some(V::ObjectiveStatus(status))) => {
+                mission.value(Task, index, Value::Status(status), at);
+            }
+            (11, _, Some(V::U8(state))) => mission.session(state, at),
+            (11, _, Some(V::U16(seconds))) => mission.time_left(seconds, at),
+            (15, var::TICKETS, Some(V::U16(tickets))) => mission.tickets(team, tickets, at),
+            (15, _, Some(V::U16(score))) => mission.zone_score(team, score, at),
+            (15, _, Some(V::F32(score))) => mission.team_score(team, score, at),
+            _ => mission.error(),
+        }
     }
 }
 
@@ -555,6 +853,213 @@ fn apply_ecs_message(
     world.gameplay(kind, &key, at);
 }
 
+/// Category 0 and 1 messages of [`weapons`].
+fn is_weapon_message(envelope: &mpi::Envelope<'_>) -> bool {
+    matches!(envelope.object.category(), 0 | 1)
+        && matches!(
+            envelope.message,
+            id::F0CC | id::UNIT_SINGLE_SHOT | id::WEAPON_GROUP_ON | id::WEAPON_GROUP_OFF
+        )
+}
+
+fn apply_weapon_message(
+    format: u32,
+    envelope: &mpi::Envelope<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    let vehicle = envelope
+        .object
+        .unit_entity()
+        .map(|e| world.entity_episode(e));
+    let Some(w) = &mut world.weapons else {
+        return;
+    };
+    let (Some(vehicle), Ok(Some(message))) = (vehicle, envelope.decode_for_format(format)) else {
+        return w.error();
+    };
+    let firing = match message {
+        Message::F0cc(m) => {
+            return match (m.rotation, m.position, m.direction) {
+                (Some(camera), Some(offset), Some(aim)) => {
+                    let view = View {
+                        camera,
+                        offset,
+                        aim,
+                        camera_index: m.index,
+                        zoom: m.value,
+                        relative_to: m.entity.filter(|_| m.attached == Some(true)),
+                    };
+                    w.view(vehicle, view, at);
+                }
+                _ => w.error(),
+            };
+        }
+        Message::UnitSingleShot(m) => m.weapon_number.map(|n| Firing::SingleShot {
+            weapon: WeaponNumber(n),
+        }),
+        Message::WeaponGroupOn(m) => m.trigger.map(|t| Firing::Trigger {
+            trigger: Trigger(t.into()),
+            pressed: true,
+        }),
+        Message::WeaponGroupOff(m) => m.trigger.map(|t| Firing::Trigger {
+            trigger: Trigger(t.into()),
+            pressed: false,
+        }),
+        _ => None,
+    };
+    match firing {
+        Some(firing) => w.firing(vehicle, firing, at),
+        None => w.error(),
+    }
+}
+
+/// `SpawnBullet` and `UnitLaunchShell`. Other classes are not decoded.
+fn apply_bullet_or_launch(
+    format: u32,
+    class: u32,
+    message: &ecs::EntityMessage<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    use ecs::message_class::{SPAWN_BULLET, UNIT_LAUNCH_SHELL};
+    if class != SPAWN_BULLET && class != UNIT_LAUNCH_SHELL {
+        return;
+    }
+    let decoded = ecs::MessageBody::read_for_format(format, class, &message.body);
+    let (vehicle, firing) = match decoded {
+        Ok(ecs::MessageBody::SpawnBullet(b)) => {
+            let index = u16::try_from(b.unit).map_err(|_| Issue::InvalidUnitIndex);
+            let firing = Firing::Bullet {
+                position: b.point3_18,
+                velocity: b.point3_24,
+                props: b.props,
+                indirect: b.flags_00[2],
+            };
+            (index.and_then(|i| world.unit_episode(i)), Some(firing))
+        }
+        Ok(ecs::MessageBody::UnitLaunchShell(l)) => (
+            world.entity_episode(message.entity),
+            Some(Firing::Launch {
+                weapon: l.weapon,
+                seconds: l.launch_time,
+            }),
+        ),
+        _ => (Err(Issue::EcsDecode), None),
+    };
+    if let Some(w) = &mut world.weapons {
+        match firing {
+            Some(firing) => w.firing(vehicle, firing, at),
+            None if class == UNIT_LAUNCH_SHELL => w.unread_launch(at),
+            None => w.error(),
+        }
+    }
+}
+
+/// Sensor targets of a movement record.
+fn apply_targets(
+    index: u16,
+    targets: &aircraft::Targets<'_>,
+    provenance: Provenance,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    if world.weapons.is_none() || targets.count == 0 {
+        return;
+    }
+    let vehicle = world.unit_episode(index);
+    for target in targets.iter() {
+        let mut track = weapons::track(&target);
+        track.object = target
+            .word_b
+            .map(|word| world.tracked_object(word, track.measured_seconds));
+        if let Some(w) = &mut world.weapons {
+            w.target(vehicle, track, at, provenance);
+        }
+    }
+}
+
+/// Explosions, which name their projectile.
+fn apply_projectile_message(
+    format: u32,
+    class: u32,
+    message: &ecs::EntityMessage<'_>,
+    at: PacketProvenance,
+    projectiles: &mut projectiles::State,
+) {
+    use ecs::message_class::{MSG_5EF9D823, PROJECTILE_PHYS_PARTIAL_STATE, PROJECTILE_PHYS_STATE};
+    match class {
+        MSG_5EF9D823 => match ecs::MessageBody::read_for_format(format, class, &message.body) {
+            Ok(ecs::MessageBody::Msg5EF9D823(m)) => projectiles.explode(&m, at),
+            _ => projectiles.error(),
+        },
+        PROJECTILE_PHYS_STATE | PROJECTILE_PHYS_PARTIAL_STATE => projectiles.physics_snapshot(),
+        _ => {}
+    }
+}
+
+/// Samples, and hit cameras, which name a projectile with a turret index.
+fn is_projectile_message(envelope: &mpi::Envelope<'_>) -> bool {
+    match envelope.message {
+        id::PROJECTILE_SYNC | id::CLIENT_PROJECTILE_SYNC => envelope.object.raw == mpi::GAME_OBJECT,
+        id::HIT_CAMERA => matches!(envelope.object.category(), 0 | 1),
+        _ => false,
+    }
+}
+
+fn apply_projectile_mpi(
+    format: u32,
+    envelope: &mpi::Envelope<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    let message = envelope.decode_for_format(format);
+    let offender = match &message {
+        Ok(Some(Message::HitCamera(camera))) => camera
+            .offender_ref()
+            .and_then(|unit| world.unit_target(unit).episode()),
+        _ => None,
+    };
+    let Some(projectiles) = &mut world.projectiles else {
+        return;
+    };
+    match message {
+        Ok(Some(Message::ProjectileSync(sync))) => {
+            for record in sync.records() {
+                match record {
+                    Ok(record) => projectiles.sample(&record, at),
+                    Err(_) => projectiles.error(),
+                }
+            }
+        }
+        Ok(Some(Message::HitCamera(camera))) => {
+            // Most name a round of a gun, which is no entity.
+            let Some(projectile) = camera.projectile.filter(|&p| projectiles.is_live(p)) else {
+                return;
+            };
+            match camera.data() {
+                // -1 and 255 name no turret.
+                Some(Ok(data)) => {
+                    let index = u8::try_from(data.offender_turret_index).ok();
+                    if let Some(index) = index.filter(|&t| t != u8::MAX) {
+                        let turret = projectiles::CameraTurret {
+                            offender,
+                            index,
+                            props: match data.projectile_props {
+                                ProjectileProps::PropsId(props) => Some(props),
+                                ProjectileProps::Inline(_) => None,
+                            },
+                        };
+                        projectiles.camera(projectile, turret, at);
+                    }
+                }
+                _ => projectiles.error(),
+            }
+        }
+        _ => projectiles.error(),
+    }
+}
+
 /// Messages the timeline decodes. None of them changes reconstruction state.
 fn is_gameplay(envelope: &mpi::Envelope<'_>) -> bool {
     let category = envelope.object.category();
@@ -606,6 +1111,9 @@ fn hit_detail(
     let detail = timeline::HitDetail {
         mission_seconds: data.time,
         projectile_uid: data.projectile_uid,
+        props: data.props_id_raw,
+        weapon: WeaponPosition(data.weapon_index),
+        position: data.pos,
         part_count: data.part_count(),
         parts_reduced,
         parts_zeroed,
@@ -632,6 +1140,7 @@ fn client_hit_detail(
         role: timeline::ClientDamageRole::from_wire(data.damage_role),
         mission_seconds: data.time,
         projectile_uid: data.projectile_uid,
+        position: data.pos,
         part_count: data.part_count(),
         parts_reduced,
         parts_zeroed,
@@ -707,6 +1216,15 @@ fn apply_ground_state(
     at: PacketProvenance,
     world: &mut World,
 ) {
+    if world.weapons.is_some() {
+        let vehicle = world.unit_episode(index);
+        let hull = state.motion.as_ref().map(|m| m.rotation);
+        let record = (source, state.unit_version, hull);
+        if let Some(w) = &mut world.weapons {
+            w.turrets(vehicle, state.slots, record, at, provenance);
+        }
+        apply_targets(index, &state.targets, provenance, at, world);
+    }
     let Some(motion) = &state.motion else {
         world.note(Metric::GroundNoMotion);
         return;
@@ -728,12 +1246,29 @@ fn apply_ground_state(
 fn apply_components<'a>(
     values: impl Iterator<Item = Result<ecs::ComponentValue<'a>>>,
     entity: ecs::EntityId,
+    creation: bool,
     at: PacketProvenance,
     world: &mut World,
 ) -> Result<bool> {
     for value in values {
         match recover(value, Issue::EcsComponent, at, world)? {
             Some(ecs::ComponentValue::UnitStorage(storage)) => world.storage(entity, &storage, at),
+            Some(value) if world.projectiles.is_some() => {
+                use ecs::ComponentValue as V;
+                let (class, descriptor) = match &value {
+                    V::Rocket(p) => (ProjectileClass::Rocket, p),
+                    V::Bomb(p) => (ProjectileClass::Bomb, p),
+                    V::Torpedo(p) => (ProjectileClass::Torpedo, p),
+                    V::Payload(p) => (ProjectileClass::Payload, p),
+                    V::Jettisoned(p) => (ProjectileClass::Jettisoned, p),
+                    _ => continue,
+                };
+                if creation {
+                    world.projectile(entity, class, descriptor, at);
+                } else if let Some(projectiles) = &mut world.projectiles {
+                    projectiles.unused(descriptor.time, at);
+                }
+            }
             Some(_) => (),
             None => return Ok(false),
         }

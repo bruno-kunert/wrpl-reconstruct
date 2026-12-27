@@ -13,8 +13,9 @@ use wrpl::damage_model::PartHp;
 use wrpl::ecs::EntityId;
 use wrpl::recording::PacketProvenance;
 
-use crate::stats::{PlayerRecord, Stat};
-use crate::{EntityGap, Episode, EventKind, PlayerSlot, Provenance};
+use crate::stats::{PlayerRecord, Stat, StatObserved};
+use crate::weapons::WeaponPosition;
+use crate::{EntityGap, Episode, EventKind, Observation, PlayerSlot, Provenance};
 
 /// Why a unit-table reference names no live episode at its packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,10 +140,19 @@ pub struct Hit {
 /// 4-bit grade (`hp >> 12`, at least 1 for nonzero HP), so a change inside
 /// one grade is not visible.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct HitDetail {
     /// Mission seconds of the hit (within 1.01 ms of the packet clock).
     pub mission_seconds: f32,
+    /// The full ECS ID of a projectile entity, or a number of a gun's round,
+    /// which is no entity. See [`crate::combat::Combat::hits_of`].
     pub projectile_uid: u32,
+    /// Handle of the ammunition, as in [`crate::projectiles::Projectile::props`].
+    pub props: u32,
+    /// The weapon in the list of [`Hit::spawner`].
+    pub weapon: WeaponPosition,
+    /// Place of the impact, world metres. An unchecked wire value.
+    pub position: [f32; 3],
     pub part_count: u16,
     /// Parts whose post-hit grade is below the grade of their pre-hit HP.
     pub parts_reduced: u16,
@@ -186,10 +196,13 @@ impl ClientDamageRole {
 
 /// Part health in a client hit context: exact pre- and post-hit HP.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ClientHitDetail {
     pub role: ClientDamageRole,
     pub mission_seconds: f32,
     pub projectile_uid: u32,
+    /// Place of the impact, world metres. An unchecked wire value.
+    pub position: [f32; 3],
     pub part_count: u16,
     /// Parts whose post-hit HP is below their pre-hit HP.
     pub parts_reduced: u16,
@@ -404,7 +417,7 @@ impl GameplayKind {
 }
 
 /// The present values in order, each once.
-fn distinct<T: Copy + PartialEq, const N: usize>(
+pub(crate) fn distinct<T: Copy + PartialEq, const N: usize>(
     values: [Option<T>; N],
 ) -> impl Iterator<Item = T> {
     (0..N).filter_map(move |i| values[i].filter(|_| !values[..i].contains(&values[i])))
@@ -555,6 +568,8 @@ pub(crate) struct TimelineState {
     pub(crate) window_bytes: usize,
     pub(crate) players: BTreeMap<PlayerSlot, PlayerRecord>,
     pub(crate) displaced: Vec<PlayerRecord>,
+    /// One for each displaced record and each of its statistics.
+    pub(crate) displaced_cost: usize,
 }
 
 impl TimelineState {
@@ -665,6 +680,9 @@ impl TimelineState {
         } else {
             let record = self.record(slot);
             for (stat, after) in values {
+                let first = Observation::observed(after, at);
+                let seen = record.observed.entry(stat);
+                seen.or_insert(StatObserved { first, latest: at }).latest = at;
                 let before = record.stats.insert(stat, after);
                 changes.extend(before.map(|before| (stat, before, after)));
             }
@@ -722,7 +740,7 @@ impl TimelineState {
         if self.after_gap {
             self.confirmed.insert(slot);
         }
-        let replaced = self.account(slot, account, unconfirmed);
+        let replaced = self.account(slot, account, unconfirmed, at);
         let record = self.record(slot);
         if !replaced && !unconfirmed && record.name.as_deref() == Some(name) {
             return;
@@ -744,7 +762,13 @@ impl TimelineState {
     /// whether another account held the slot before. Values recorded without an
     /// account are those of another one if a part was missing since
     /// (`unconfirmed`).
-    fn account(&mut self, slot: PlayerSlot, account: i64, unconfirmed: bool) -> bool {
+    fn account(
+        &mut self,
+        slot: PlayerSlot,
+        account: i64,
+        unconfirmed: bool,
+        at: PacketProvenance,
+    ) -> bool {
         let record = self
             .players
             .entry(slot)
@@ -757,16 +781,21 @@ impl TimelineState {
                 false
             }
             _ => {
+                let occupancy = record.occupancy + 1;
                 let mut old = std::mem::replace(
                     record,
                     PlayerRecord {
                         account_id: Some(account),
+                        since: Some(at),
+                        occupancy,
                         ..PlayerRecord::new(slot)
                     },
                 );
                 self.issue(TimelineIssue::AccountChanged);
                 self.replaced.insert(slot);
-                if self.displaced.len() < self.max_events {
+                let cost = 1 + old.stats.len();
+                if self.displaced_cost + cost <= self.max_events {
+                    self.displaced_cost += cost;
                     old.displaced = true;
                     self.displaced.push(old);
                 } else {

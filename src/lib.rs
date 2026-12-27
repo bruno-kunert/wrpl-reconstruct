@@ -17,7 +17,13 @@
 //! | Vehicle model, type and owner | always | [`Report::vehicles`], [`Report::vehicle`] |
 //! | Player and vehicle association | always | [`WorldState::player`], [`Report::player_history`] |
 //! | Movement | [`Options::max_track_points`] | [`Report::tracks`] |
+//! | Turret angles, firing and sensor targets | [`Options::max_weapon_observations`] | [`Report::weapons`] |
+//! | Projectile trajectories | [`Options::max_projectile_samples`] | [`Report::projectiles`] |
+//! | Launches, hits and explosions with their vehicles and projectiles | the two options above and the timeline | [`Report::combat`] |
+//! | Tickets, zones, airfields, tasks and the phases of the match | [`Options::max_mission_events`] | [`Report::mission`] |
+//! | Captures with the credited players, and the result of the match | the timeline and the mission | [`players::Players::captures`], [`players::Players::outcome`] |
 //! | Gameplay, damage, names, chat and statistics | [`Options::max_timeline_events`] | [`Report::timeline`] |
+//! | History of one player | the timeline, and the options whose records it should hold | [`combat::Combat::players`] |
 //! | Final results | always | [`Report::final_results`] |
 //! | Missing context | always | [`Report::reached_end`], [`Report::coverage`], [`Report::is_partial`] |
 //!
@@ -37,11 +43,16 @@
 //! # Ok::<(), wrpl_reconstruct::RecordingError>(())
 //! ```
 
+pub mod combat;
 mod decode;
 mod error;
+pub mod mission;
+pub mod players;
+pub mod projectiles;
 mod state;
 pub mod stats;
 pub mod timeline;
+pub mod weapons;
 mod world;
 
 /// The parser whose types appear in this API. Use it through this re-export.
@@ -52,9 +63,9 @@ pub use error::RecordingError;
 pub use state::{
     AircraftState, Association, AssociationGap, Coverage, CurrentClaim, EntityGap, EntityState,
     Episode, Event, EventKind, Freshness, GroundSource, GroundState, Issue, IssueCount,
-    MODEL_MAX_BYTES, Metric, Motion, Observation, PlayerSlot, PlayerState, Pose, PositionFrame,
-    Provenance, RemovalState, StateScope, Summary, Track, TrackPoint, UnattachedStatus, UnitIndex,
-    UnitState, Vehicle, VehicleInfo, WorldState, replay_time,
+    MODEL_MAX_BYTES, Metric, Moment, Motion, Observation, PlayerSlot, PlayerState, Pose,
+    PositionFrame, Provenance, RemovalState, StateScope, Summary, Track, TrackPoint,
+    UnattachedStatus, UnitIndex, UnitState, Vehicle, VehicleInfo, WorldState, replay_time,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,13 +111,28 @@ pub struct Options {
     /// Retain tracks only for these full ECS IDs (every episode of each).
     /// `None` keeps tracks for every vehicle.
     pub track_entities: Option<BTreeSet<EntityId>>,
-    /// Retain the first this many [`timeline::GameplayEvent`]s (and as many
-    /// displaced player records). Later ones are counted in
+    /// Retain the first this many [`timeline::GameplayEvent`]s, and displaced
+    /// player records with as many statistics. Later ones are counted in
     /// [`timeline::Timeline`]. With zero, no gameplay message is decoded and
     /// [`Report::timeline`] is `None`. The timeline never changes another
     /// report field or whether the reconstruction succeeds. Its own decode and
     /// limit failures are counted in [`timeline::Timeline::issues`].
     pub max_timeline_events: usize,
+    /// Retain the first this many weapon observations ([`weapons::Weapons`]).
+    /// Each turret slot of a record counts as one. All lists end at the first that
+    /// does not fit. Zero decodes none and leaves [`Report::weapons`] `None`. They
+    /// never change another report field or whether the reconstruction succeeds.
+    pub max_weapon_observations: usize,
+    /// Retain projectiles and the first this many of their observations
+    /// ([`projectiles::Projectiles`]). Zero decodes none and leaves
+    /// [`Report::projectiles`] `None`. Projectiles never change another report
+    /// field or whether the reconstruction succeeds.
+    pub max_projectile_samples: usize,
+    /// Retain the first this many mission events, objectives and areas
+    /// ([`mission::Mission`]). Zero decodes none and leaves [`Report::mission`]
+    /// `None`. The mission never changes another report field or whether the
+    /// reconstruction succeeds.
+    pub max_mission_events: usize,
 }
 
 impl Default for Options {
@@ -121,12 +147,16 @@ impl Default for Options {
             max_track_points: 0,
             track_entities: None,
             max_timeline_events: 0,
+            max_weapon_observations: 0,
+            max_projectile_samples: 0,
+            max_mission_events: 0,
         }
     }
 }
 
 /// Whether a requested cutoff can be located in the observed stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CutoffStatus {
     /// Prefix through every consecutively observed packet at or below the cutoff.
     ObservedPrefix,
@@ -224,8 +254,11 @@ pub struct Cutoff<T> {
 /// it carries [`StateScope::SinceSeekEntry`] and lacks what the skipped
 /// prefix would have supplied.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Report {
     pub entry: Entry,
+    /// The slot of the recording client. `None` for a server.
+    pub recorder: Option<PlayerSlot>,
     pub completion: StreamCompletion,
     /// Missing parts between visited ones, in the order of the traversal. A part that
     /// is missing where the links lead ends the traversal instead
@@ -252,6 +285,13 @@ pub struct Report {
     pub tracks: Vec<Track>,
     /// Gameplay timeline, if [`Options::max_timeline_events`] requested one.
     pub timeline: Option<timeline::Timeline>,
+    /// Weapon observations, if [`Options::max_weapon_observations`] requested
+    /// them.
+    pub weapons: Option<weapons::Weapons>,
+    /// Projectiles, if [`Options::max_projectile_samples`] requested them.
+    pub projectiles: Option<projectiles::Projectiles>,
+    /// The mission, if [`Options::max_mission_events`] requested it.
+    pub mission: Option<mission::Mission>,
 }
 
 impl<T> Cutoff<T> {
@@ -399,6 +439,10 @@ pub fn reconstruct<S: PartSource>(
 ///   index is bound and no association resolves. Motion samples are
 ///   [`Issue::UnitIndexBeforeEntry`].
 /// - Ground histories start empty ([`Issue::GroundBaseBeforeEntry`]).
+/// - Weapon observations need a vehicle, so all of them are counted in
+///   [`weapons::Weapons::unresolved`].
+/// - No projectile is known, so [`projectiles::Projectiles::unattached`] holds
+///   every sample and explosion.
 ///
 /// Fails with [`Error::BadLayout`] unless `anchor_part` is one of
 /// [`Recording::seek_snapshots`].
@@ -463,6 +507,18 @@ fn pass<S: PartSource>(
     }
     if options.max_timeline_events > 0 {
         world.enable_timeline(options.max_timeline_events);
+    }
+    if options.max_weapon_observations > 0 {
+        world.weapons = Some(weapons::State::new(options.max_weapon_observations));
+    }
+    if options.max_projectile_samples > 0 {
+        world.projectiles = Some(projectiles::State::new(options.max_projectile_samples));
+    }
+    if options.max_mission_events > 0
+        && let Some(first) = recording.parts().next()
+    {
+        let setup = mission::MissionSetup::new(first.header());
+        world.mission = Some(mission::State::new(setup, options.max_mission_events));
     }
     // Cutoff -> (summary requested, snapshot requested).
     let mut cutoffs = BTreeMap::<u32, (bool, bool)>::new();
@@ -562,6 +618,9 @@ fn pass<S: PartSource>(
                     in_gap = false;
                 }
                 decoder.apply(packet, &mut world)?;
+                if let (Some(mission), Some(time)) = (&mut world.mission, replay_time(at)) {
+                    mission.tick(time);
+                }
                 terminated_part =
                     matches!(kind, Some(PacketType::EndMarker | PacketType::NextSegment));
                 reached
@@ -586,8 +645,10 @@ fn pass<S: PartSource>(
                         )?;
                     }
                     in_gap = true;
+                    let last = place.last_packet;
+                    let packet = last.map_or(0, |at| at.stream_packet_index + 1);
                     decoder.enter_after_gap();
-                    world.enter_after_gap(next.to_part);
+                    world.enter_after_gap(next.to_part, packet);
                     part_gaps.push(PartGap {
                         from_part: next.from_part,
                         to_part: next.to_part,
@@ -634,9 +695,12 @@ fn pass<S: PartSource>(
         unlocatable(cutoff, status, &mut summaries, &mut snapshots);
     }
     let final_state = world.snapshot(clock);
-    let output = world.finish();
+    let output = world.finish(&part_gaps);
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),
+        recorder: u16::try_from(recording.identity().player_no)
+            .ok()
+            .map(PlayerSlot),
         completion,
         part_gaps,
         coverage: output.coverage,
@@ -651,6 +715,9 @@ fn pass<S: PartSource>(
         vehicles: output.vehicles,
         tracks: output.tracks,
         timeline: output.timeline,
+        weapons: output.weapons,
+        projectiles: output.projectiles,
+        mission: output.mission,
     })
 }
 

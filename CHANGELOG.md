@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.2.0
+
+### Fixed
+
+- Entities, vehicles, references and tracks continued across parts that the recording leaves out. They now end there. `Report::part_gaps` lists such places, and `reached_end` is false, which was true before.
+- A `PlayerRecord` could mix the values of two accounts across a missing part.
+- `FinalResults::join` could join a row to a wrong record if another record was not kept.
+
+These errors need a recording with a part missing in the middle or a very low `max_timeline_events`. The output for ordinary recordings is the same as in 0.1.0.
+
+### Added
+
+- [Weapons and projectiles](docs/combat.md): `Options::max_weapon_observations`, `Options::max_projectile_samples` and `Report::combat`.
+- [Player histories](docs/player-history.md): `Combat::players`, with statistics over time.
+- [Mission](docs/mission.md): `Options::max_mission_events`, `Players::captures` and `Players::outcome`.
+- `Timeline::ended`, `Report::recorder`, `FinalResults::status`, and ammunition, weapon and position in `HitDetail`.
+- Examples `combat` and `mission_timeline`.
+
+### Migration from 0.1.0
+
+| 0.1.0 | 0.2.0 |
+|---|---|
+| `results.join(&timeline.players)` | `results.join(&timeline)` |
+| `Options` literal with all fields | End it with `..Options::default()` |
+| Exhaustive `match` on `CutoffStatus` or `StateScope` | Add a wildcard arm. Both have a new value for missing parts and are `non_exhaustive` |
+| Destructuring or building `Report`, `HitDetail` or `ClientHitDetail` | Read the fields. They are `non_exhaustive` |
+| Literals of `PlayerRecord` or `FinalResults` | Set the new fields `observed`, `since`, `occupancy` and `status` |
+| Literals of `Timeline` | End them with `..Timeline::default()`. The field `ended` is new |
+| Low `max_timeline_events` | Records of replaced accounts now count with each of their statistics. More of them can be omitted |
+
+The `player_timeline` example now uses the player histories and prints another format. The CLI has no new options.
+
+## 0.1.0
+
+First release.

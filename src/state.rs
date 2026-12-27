@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::PartGap;
 use wrpl::ecs::EntityId;
 use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{aircraft, ground_sync};
@@ -22,6 +23,57 @@ pub enum Provenance {
     Observed,
     /// Recovered from a delta, a registry join or two recorded snapshots.
     Reconstructed,
+}
+
+/// A moment of a recording, for lookups of a state. If the packet clock goes
+/// backwards, only a packet names one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// After this packet.
+    Packet(u64),
+    /// After the last packet with a clock up to this time in milliseconds. A
+    /// change in a packet without a clock can leave the value open.
+    Time(u32),
+}
+
+/// A packet without a clock can be before or after a time.
+pub(crate) struct Untimed;
+
+impl Moment {
+    /// Whether a packet is up to this moment.
+    pub(crate) fn includes(self, at: PacketProvenance) -> Result<bool, Untimed> {
+        match self {
+            Self::Packet(packet) => Ok(at.stream_packet_index <= packet),
+            Self::Time(time) => replay_time(at).map(|ms| ms <= time).ok_or(Untimed),
+        }
+    }
+
+    /// The last of some values in packet order up to this moment. A value without
+    /// a packet (`of`) is from before the first one.
+    pub(crate) fn latest<T>(
+        self,
+        values: &[T],
+        of: impl Fn(&T) -> Option<PacketProvenance>,
+    ) -> Result<Option<&T>, Untimed> {
+        let is_past = |value: &T| of(value).map_or(Ok(true), |at| self.includes(at));
+        let includes = |value: &T| is_past(value).unwrap_or(false);
+        let next = match self {
+            Self::Packet(_) => values.partition_point(includes),
+            Self::Time(_) => values.iter().rposition(includes).map_or(0, |i| i + 1),
+        };
+        if let Some(later) = values.get(next) {
+            is_past(later)?;
+        }
+        Ok(next.checked_sub(1).map(|i| &values[i]))
+    }
+
+    /// Whether this is a time in a missing part.
+    pub(crate) fn is_in_gap(self, gap: &PartGap) -> bool {
+        let Self::Time(time) = self else {
+            return false;
+        };
+        gap.last_ms.is_none_or(|last| last < time) && gap.next_ms.is_none_or(|next| time < next)
+    }
 }
 
 /// A value with the packet that supplied it.
@@ -615,6 +667,7 @@ pub struct Coverage {
 
 /// What a state was reconstructed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateScope {
     /// Chronological traversal from part 0, the reference reconstruction.
     FromStart,

@@ -968,6 +968,9 @@ fn results_join_only_unique_positive_accounts() {
         name: None,
         team: None,
         stats: BTreeMap::new(),
+        observed: BTreeMap::new(),
+        since: None,
+        occupancy: 0,
         displaced,
     };
     let players = [
@@ -996,6 +999,7 @@ fn results_join_only_unique_positive_accounts() {
     let results = FinalResults {
         part: 0,
         is_final: true,
+        status: None,
         rows,
         omitted_rows: 0,
     };
@@ -1185,6 +1189,7 @@ fn final_results_use_the_last_visited_part_with_results() {
             Some(FinalResults {
                 part: 1,
                 is_final: false,
+                status: None,
                 rows: vec![row(Some(200), 2, 3), row(Some(-1), 1, 0)],
                 omitted_rows: 0,
             })
@@ -2969,7 +2974,8 @@ fn displaced_player_records_share_the_event_budget() {
         let r = run_with(
             &[part(format, 0, SERVER_PLAYER_NO, packets)],
             Options {
-                max_timeline_events: 2,
+                // Each record counts with its statistics. All but the score.
+                max_timeline_events: 2 * Stat::ALL.len() + 1,
                 ..Options::default()
             },
         );
@@ -3161,6 +3167,7 @@ fn results_keys_map_to_their_statistics() {
             Some(FinalResults {
                 part: 0,
                 is_final: true,
+                status: None,
                 rows: vec![expected],
                 omitted_rows: 0,
             })
