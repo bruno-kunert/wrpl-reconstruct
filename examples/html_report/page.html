@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width">
+<title>Replay reconstruction report</title>
+<style>
+:root { color-scheme: light dark; --line: #8886; --soft: #8882; --blue: #2a6fc9; --orange: #b85a14; --red: #c62828; --grey: #707070; --me: #2a6fc91c; }
+@media (prefers-color-scheme: dark) { :root { --blue: #6cabff; --orange: #ff9d52; --red: #ff7a7a; --grey: #a0a0a0; --me: #6cabff24; } }
+* { box-sizing: border-box; }
+body { font: 13px/1.4 system-ui, sans-serif; margin: 0 auto; max-width: 1700px; padding: 8px 14px 32px; }
+h1 { font-size: 15px; margin: 0; } h2 { font-size: 13px; margin: 0 0 4px; }
+table { border-collapse: collapse; } td, th { padding: 1px 8px 1px 0; text-align: left; vertical-align: top; }
+th { font-weight: 600; } td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.lines td, .lines th { border-bottom: 1px solid var(--soft); padding: 2px 8px; }
+.bar { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 6px 0; }
+.main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+@media (max-width: 1000px) { .main { grid-template-columns: minmax(0, 1fr); } }
+.scroll { overflow: auto; border: 1px solid var(--line); } .scroll th { position: sticky; top: 0; background: Canvas; }
+#kinds { margin: 6px 0; } #kinds > div { display: flex; flex-wrap: wrap; gap: 0 12px; align-items: center; } #kinds h3 { font-size: 13px; margin: 0; width: 190px; }
+#meanings { margin: 4px 0; } #meanings th[colspan] { padding-top: 8px; } #meanings td:first-child { white-space: nowrap; }
+canvas { width: 100%; border: 1px solid var(--line); display: block; }
+#list { height: 62vh; min-height: 300px; list-style: none; margin: 0; padding: 0; position: relative; }
+#list li { display: grid; grid-template-columns: 78px minmax(0, 1fr) auto; gap: 0 8px; padding: 2px 8px 2px 5px; border-bottom: 1px solid var(--soft); border-left: 3px solid transparent; cursor: pointer; }
+#list li:hover { background: var(--soft); } #list li.me { border-left-color: var(--blue); background: var(--me); } #list li.on { outline: 2px solid var(--blue); outline-offset: -2px; }
+.time { all: unset; cursor: pointer; font-variant-numeric: tabular-nums; color: var(--grey); } .cat { color: var(--grey); white-space: nowrap; }
+.detail { grid-column: 2 / 4; cursor: auto; padding: 4px 0 6px; } .detail td { overflow-wrap: anywhere; } .detail td:first-child { color: var(--grey); white-space: nowrap; } .detail h3 { font-size: 13px; margin: 6px 0 0; }
+.sentence { overflow-wrap: anywhere; }
+.who { all: unset; cursor: pointer; font-weight: 600; } .who.v { font-weight: 400; } .who .m { font-weight: 400; } .who.self { color: var(--blue); }
+.who:hover { text-decoration: underline; }
+button:focus-visible, .who:focus-visible, .time:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+#tip { position: fixed; z-index: 9; max-width: 420px; padding: 4px 8px; background: Canvas; border: 1px solid var(--line); box-shadow: 0 1px 4px #0004; pointer-events: none; white-space: pre-line; overflow-wrap: anywhere; }
+#warnings p { border-left: 3px solid var(--red); padding: 1px 8px; margin: 4px 0; }
+.rec { color: var(--orange); } .old, .na, .note { color: var(--grey); } .na { font-style: italic; } .bad { color: var(--red); }
+select { max-width: 330px; } #at { width: 80px; } #time { width: 260px; } #world { max-height: 34vh; } details > summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="bar"><h1 id="title"></h1><span id="facts"></span><details><summary>Recording details</summary><div class="bar"><table id="overview"></table><table id="issues"></table></div></details></div>
+<div id="warnings"></div>
+<div class="bar">
+  <label>Player <select id="slot"></select></label>
+  <label>Vehicle <select id="vehicle"></select></label>
+  <label>Search <input type="search" id="search"></label>
+  <label>Go to <input id="at" placeholder="m:ss"></label>
+  <button id="go">Go</button>
+  <button id="clear">Clear filters</button>
+</div>
+<div class="main">
+<section aria-label="Timeline">
+  <div id="kinds"></div>
+  <details id="meanings"><summary>What the entries count</summary>
+    <p class="note">Entries of the whole recording, whatever the filters show. A row above can hold several. Kinds count different things, so their totals need not agree. A life is the time of one vehicle between two respawn messages or revivals.</p>
+    <table id="totals" class="lines"></table>
+  </details>
+  <canvas id="lanes" role="img" aria-label="Listed entries by category and time"></canvas>
+  <div class="bar"><strong id="count"></strong><button id="prev">Previous</button><button id="next">Next</button><span id="page"></span><span class="rec">Reconstructed</span><span class="note">other entries are observed records</span></div>
+  <ol id="list" class="scroll"></ol>
+</section>
+<section aria-label="Selection">
+  <h2>Movement</h2>
+  <div id="track-note"></div>
+  <canvas id="plot" role="img" aria-label="Recorded positions seen from above"></canvas>
+  <div class="bar"><span>● observed</span><span class="rec">● reconstructed</span><span>□ first, last</span><span class="bad">＋ last known at world state</span><span id="hover"></span></div>
+  <div class="bar"><h2>World state</h2><input type="range" id="time" min="0" step="1" aria-label="World state time"><strong id="time-text"></strong></div>
+  <div id="counts" class="note"></div>
+  <div class="scroll" id="world"><table id="world-vehicles" class="lines"></table></div>
+</section>
+</div>
+<div class="bar"><h2>Players</h2><span id="results-note"></span></div>
+<div class="scroll"><table id="players" class="lines"></table></div>
+<div id="tip" role="tooltip" hidden></div>
+
+<script type="application/json" id="data">@DATA@</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const PAGE = 300;
+
+// Replay text reaches the page only through text nodes.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function tr(cells, tag = "td") {
+  const row = el("tr");
+  for (const c of cells) {
+    const cell = el(tag);
+    if (typeof c === "number") cell.className = "n";
+    cell.append(c instanceof Node ? c : String(c));
+    row.append(cell);
+  }
+  return row;
+}
+const na = () => el("span", "unavailable", "na");
+const or = v => v === null ? na() : v;
+function clock(ms) {
+  if (ms === null) return "untimed";
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}.${String(ms % 1000).padStart(3, "0")}`;
+}
+function age(ms) {
+  if (ms === null) return el("span", " untimed", "old");
+  if (ms < 0) return el("span", " age undefined", "old");
+  return ms === 0 ? el("span", " at this time") : el("span", ` last known, ${(ms / 1000).toFixed(1)} s old`, "old");
+}
+
+// Players and vehicles. A holder is a slot with the name recorded for it.
+const [ID, MODEL, TYPE, OWNER] = [0, 1, 2, 3];
+const short = i => D.vehicles[i][MODEL]?.split("/").pop() || "unknown model";
+const playerName = h => D.holders[h][1] ?? `Player ${D.holders[h][0]}`;
+// Sentence parts are text, [replay text] or [holder, vehicle].
+const isWho = s => typeof s !== "string" && s.length === 2;
+const label = (h, v) => h === null ? short(v) : v === null ? playerName(h) : `${playerName(h)} (${short(v)})`;
+// The holder of a slot in a world state, the last among the first `count`. The
+// timeline may not name one.
+const unnamed = new Map(), holdersOf = new Map();
+D.holders.forEach(([slot], h) => holdersOf.has(slot) ? holdersOf.get(slot).push(h) : holdersOf.set(slot, [h]));
+function holderAt(slot, count) {
+  const known = holdersOf.get(slot) ?? [];
+  let [from, to] = [0, known.length];
+  while (from < to) { const middle = (from + to) >> 1; known[middle] < count ? from = middle + 1 : to = middle; }
+  if (from > 0) return known[from - 1];
+  if (!unnamed.has(slot)) unnamed.set(slot, D.holders.push([slot, null]) - 1);
+  return unnamed.get(slot);
+}
+function facts(h, v) {
+  const lines = [];
+  if (h !== null) {
+    const [slot, name] = D.holders[h];
+    lines.push(`Player slot ${slot}${slot === D.recorder ? ", recorded this replay" : ""}`);
+    if (name === null) lines.push(D.names ? "No name recorded at this point" : "Name hidden");
+  }
+  if (v !== null) {
+    const [id, model, type, owner] = D.vehicles[v];
+    lines.push(`Vehicle ${id}`, `Model ${model ?? "unavailable"}`, `Type ${type ?? "unavailable"}`, `Owner claim ${owner === null ? "none" : "slot " + owner}`);
+  }
+  return lines.join("\n");
+}
+// `focus` is the element that takes the keyboard focus.
+function tip(target, text, focus = target) {
+  const show = () => {
+    $("tip").textContent = text; $("tip").hidden = false;
+    const r = target.getBoundingClientRect(), t = $("tip").getBoundingClientRect();
+    $("tip").style.left = Math.max(4, Math.min(r.left, innerWidth - t.width - 4)) + "px";
+    $("tip").style.top = (r.bottom + t.height + 6 < innerHeight ? r.bottom + 4 : Math.max(4, r.top - t.height - 4)) + "px";
+  };
+  focus.setAttribute("aria-describedby", "tip");
+  target.onmouseenter = focus.onfocus = show;
+  target.onmouseleave = focus.onblur = hideTip;
+}
+const hideTip = () => { $("tip").hidden = true; };
+function who(h, v) {
+  const b = el("button", undefined, "who" + (h === null ? " v" : "") + (h !== null && D.holders[h][0] === D.recorder ? " self" : ""));
+  if (h === null) b.append(el("bdi", short(v)));
+  else {
+    b.append(el("bdi", playerName(h)));
+    if (v !== null) b.append(" ", el("span", `(${short(v)})`, "m"));
+  }
+  tip(b, facts(h, v));
+  b.onclick = ev => {
+    ev.stopPropagation();
+    // The lists are rebuilt. Keep the row and the keyboard focus.
+    const li = b.closest("#list li"), row = li?.dataset.row, k = li ? [...li.querySelectorAll(".who")].indexOf(b) : 0;
+    if (li) marked = Number(row);
+    h === null ? select("", v) : select(D.holders[h][0], "");
+    const again = li && $("list").querySelector(`li[data-row="${row}"]`)?.querySelectorAll(".who")[k];
+    (again ?? $(h === null ? "vehicle" : "slot")).focus({ preventScroll: true });
+    hideTip();
+  };
+  return b;
+}
+
+// Filters.
+const slotSel = () => $("slot").value === "" ? null : Number($("slot").value);
+const vehicleSel = () => $("vehicle").value === "" ? null : Number($("vehicle").value);
+function option(value, text) { const o = el("option", text); o.value = value; return o; }
+function fillVehicles() {
+  const keep = $("vehicle").value, slot = slotSel();
+  $("vehicle").replaceChildren(option("", "All"));
+  D.vehicles.forEach((v, i) => {
+    if (slot === null || v[OWNER] === slot) $("vehicle").append(option(i, `${short(i)}, ${v[ID]}`));
+  });
+  $("vehicle").value = keep;
+  if ($("vehicle").selectedIndex < 0) $("vehicle").value = "";
+}
+function select(slot, vehicle) {
+  $("slot").value = slot; fillVehicles(); $("vehicle").value = vehicle; update();
+}
+const [MS, CATEGORY, REC, SENTENCE, SLOTS, VEHICLES, SOURCES] = [0, 1, 2, 3, 4, 5, 6];
+const plain = r => r[SENTENCE].map(s => isWho(s) ? label(...s) : String(s)).join("");
+const searchText = D.rows.map(r => [plain(r), D.categories[r[CATEGORY]][0], ...r[VEHICLES].map(v => D.vehicles[v][ID] + " " + D.vehicles[v][MODEL]), ...r[SLOTS].map(s => "slot " + s)].join("\n").toLowerCase());
+const GROUP = 2;
+const groups = D.groups.map(name => {
+  const box = el("div"), h = el("h3", name);
+  h.id = "group-" + $("kinds").childElementCount;
+  box.setAttribute("role", "group"); box.setAttribute("aria-labelledby", h.id);
+  box.append(h); $("kinds").append(box);
+  return box;
+});
+const boxes = D.categories.map(([name, on, group, about], k) => {
+  const n = D.rows.filter(r => r[CATEGORY] === k).length, box = el("input"), l = el("label");
+  box.type = "checkbox"; box.checked = on === 1; box.disabled = n === 0; box.onchange = () => update();
+  l.append(box, ` ${name} `, el("span", n, "note")); groups[group].append(l);
+  tip(l, about, box);
+  return box;
+});
+const buttons = el("div");
+for (const on of [true, false]) {
+  const b = el("button", on ? "All" : "None");
+  b.id = on ? "all" : "none"; b.onclick = () => { boxes.forEach(x => x.checked = on); update(); };
+  buttons.append(b);
+}
+$("kinds").append(buttons);
+// Categories in the order of their groups.
+const ordered = D.categories.map((_, k) => k).sort((a, b) => D.categories[a][GROUP] - D.categories[b][GROUP] || a - b);
+function drawTotals() {
+  const table = $("totals");
+  table.append(tr(["Entry", "Total", "Identical copies", "Vehicles", "Meaning"], "th"));
+  D.groups.forEach((name, g) => {
+    const rows = D.counts.filter(c => c[0] === g);
+    if (!rows.length) return;
+    const head = tr([name], "th"); head.firstChild.colSpan = 5; table.append(head);
+    for (const [, kind, basis, total, copies, vehicles, splits, about] of rows) {
+      const what = el("span"), meaning = el("span", about);
+      what.append(kind, el("br"), el("span", ["recorded message", "recorded change", "reconstructed event"][basis], basis === 2 ? "rec" : "note"));
+      for (const s of splits) meaning.append(el("br"), el("span", s.map(([n, label]) => `${n} ${label}`).join(", "), "note"));
+      table.append(tr([what, total, copies || "", vehicles ?? "", meaning]));
+    }
+  });
+}
+let shown = [], first = 0, marked = null;
+const open = new Set();
+function filter() {
+  const slot = slotSel(), vehicle = vehicleSel(), words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  shown = D.rows.map((_, i) => i).filter(i => {
+    const r = D.rows[i];
+    return boxes[r[CATEGORY]].checked && (slot === null || r[SLOTS].includes(slot)) && (vehicle === null || r[VEHICLES].includes(vehicle))
+      && words.every(w => searchText[i].includes(w));
+  });
+}
+
+// Timeline list.
+function detail(i) {
+  const r = D.rows[i], box = el("div", undefined, "detail"), table = el("table");
+  table.append(tr(["Time", r[MS] === null ? "no packet clock" : `${clock(r[MS])} (${r[MS]} ms packet clock)`]), tr(["Category", D.categories[r[CATEGORY]][0]]));
+  const seen = new Set();
+  for (const s of r[SENTENCE]) if (isWho(s) && !seen.has(String(s))) {
+    seen.add(String(s));
+    const cell = el("span"); cell.append(el("bdi", label(...s)), ": " + facts(...s).split("\n").join(", "));
+    table.append(tr([s[0] === null ? "Vehicle" : "Player", cell]));
+  }
+  box.append(table);
+  for (const [kind, ms, packet, part, index, rec, repeats, fields] of r[SOURCES]) {
+    const t = el("table");
+    box.append(el("h3", `${kind}, ${rec ? "reconstructed" : "observed"}`), t);
+    t.append(tr(["Source", `packet ${packet}, part ${part}, packet ${index} of the part${ms === r[MS] ? "" : `, at ${clock(ms)}`}`]));
+    if (repeats.length) t.append(tr(["Identical records", `${repeats.length} at the same time, packets ${repeats.join(", ")}`]));
+    for (const [name, value, gap] of fields) t.append(tr([name, el("span", value, gap ? "bad" : "")]));
+  }
+  if (r[MS] !== null) {
+    let at = -1;
+    D.snapshots.forEach((s, k) => { if (s[0] !== null && s[0] <= r[MS]) at = k; });
+    if (at >= 0) {
+      const b = el("button", `World state at ${clock(D.snapshots[at][0])}`);
+      b.onclick = () => { $("time").value = at; $("time").oninput(); };
+      box.append(b);
+    }
+  }
+  box.onclick = ev => ev.stopPropagation();
+  return box;
+}
+function item(i) {
+  const r = D.rows[i], li = el("li"), time = el("button", clock(r[MS]), "time"), s = el("span", undefined, "sentence");
+  for (const part of r[SENTENCE]) s.append(isWho(part) ? who(...part) : typeof part === "string" ? part : el("bdi", part[0]));
+  li.className = [slotSel() !== D.recorder && r[SLOTS].includes(D.recorder) ? "me" : "", i === marked ? "on" : ""].join(" ");
+  li.append(time, s, el("span", D.categories[r[CATEGORY]][0], r[REC] ? "cat rec" : "cat"));
+  const show = () => { time.setAttribute("aria-expanded", open.has(i)); li.querySelector(".detail")?.remove(); if (open.has(i)) li.append(detail(i)); };
+  li.onclick = () => { if (getSelection().toString()) return; open.has(i) ? open.delete(i) : open.add(i); show(); };
+  li.dataset.row = i;
+  show();
+  return li;
+}
+function drawList(scroll) {
+  hideTip();
+  $("list").replaceChildren(...shown.slice(first, first + PAGE).map(item));
+  $("count").textContent = `${shown.length} of ${D.rows.length} entries`;
+  $("page").textContent = shown.length > PAGE ? `${first + 1} to ${Math.min(first + PAGE, shown.length)}` : "";
+  $("prev").hidden = $("next").hidden = shown.length <= PAGE;
+  $("prev").disabled = first === 0; $("next").disabled = first + PAGE >= shown.length;
+  const target = scroll && $("list").querySelector("li.on");
+  $("list").scrollTop = target ? target.offsetTop - $("list").clientHeight / 3 : 0;
+}
+function mark(position) {
+  marked = shown[position]; first = Math.floor(position / PAGE) * PAGE;
+  drawList(true); drawLanes();
+}
+// The first listed entry at or after a time, or the last one.
+function goTo() {
+  const m = /^\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*$/.exec($("at").value);
+  $("at").setAttribute("aria-invalid", !m);
+  if (!m || !shown.length) return;
+  const ms = (Number(m[1] ?? 0) * 60 + Number(m[2])) * 1000;
+  const k = shown.findIndex(i => D.rows[i][MS] !== null && D.rows[i][MS] >= ms);
+  mark(k < 0 ? shown.length - 1 : k);
+}
+
+// Overview chart.
+function canvas(id, height) {
+  const c = $(id), w = c.clientWidth, r = devicePixelRatio || 1;
+  c.style.height = height + "px"; c.width = w * r; c.height = height * r;
+  const g = c.getContext("2d"); g.scale(r, r); g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
+  const css = getComputedStyle(document.documentElement);
+  return { c, g, w, h: height, fg: getComputedStyle(document.body).color, color: n => css.getPropertyValue(n) };
+}
+const LEFT = 105, LANE = 13;
+let lanes = [];
+const laneX = (t, w) => LEFT + (w - LEFT - 12) * t / Math.max(D.end ?? 1, 1);
+function niceStep(span, count) {
+  const raw = Math.max(span / count, 1e-6), p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map(m => m * p).find(s => s >= raw);
+}
+function drawLanes() {
+  lanes = ordered.filter(k => boxes[k].checked && !boxes[k].disabled);
+  const { g, w, h, fg, color } = canvas("lanes", lanes.length * LANE + 18);
+  g.fillStyle = fg;
+  lanes.forEach((k, i) => g.fillText(D.categories[k][0], 4, i * LANE + LANE / 2 + 1));
+  if (D.end) {
+    const step = [5, 10, 30, 60, 120, 300, 600, 1200].map(s => s * 1000).find(s => D.end / s <= 12) ?? 3600000;
+    g.textAlign = "center";
+    for (let t = 0; t <= D.end; t += step) {
+      const x = laneX(t, w);
+      g.fillStyle = color("--soft"); g.fillRect(x, 0, 1, h - 16);
+      g.fillStyle = fg; g.fillText(clock(t).slice(0, -4), x, h - 8);
+    }
+    g.textAlign = "left";
+  }
+  const draw = i => {
+    const r = D.rows[i], on = i === marked, me = r[SLOTS].includes(D.recorder);
+    g.fillStyle = on ? color("--red") : me ? color("--blue") : color("--grey");
+    g.fillRect(laneX(r[MS], w) - 1, lanes.indexOf(r[CATEGORY]) * LANE + 2, on ? 4 : 2, LANE - 3);
+  };
+  const timed = shown.filter(i => D.rows[i][MS] !== null);
+  timed.filter(i => !D.rows[i][SLOTS].includes(D.recorder)).forEach(draw);
+  timed.filter(i => D.rows[i][SLOTS].includes(D.recorder)).forEach(draw);
+  if (timed.includes(marked)) draw(marked);
+  const at = D.snapshots[$("time").value][0];
+  if (at !== null) { g.fillStyle = color("--red"); g.fillRect(laneX(at, w), 0, 1, h - 16); }
+}
+$("lanes").onclick = ev => {
+  const lane = lanes[Math.floor(ev.offsetY / LANE)], w = $("lanes").clientWidth;
+  let best = -1, d = Infinity;
+  shown.forEach((i, k) => {
+    const r = D.rows[i], n = r[MS] === null ? Infinity : Math.abs(laneX(r[MS], w) - ev.offsetX);
+    if (r[CATEGORY] === lane && n < d) { best = k; d = n; }
+  });
+  if (best >= 0) mark(best);
+};
+
+// Movement. Differences back to absolute values, once.
+const tracks = D.tracks.map(([vehicle, samples, drawable, gaps, longest, t, x, z, flags]) => {
+  let a = 0, b = 0, c = 0;
+  return { vehicle, samples, drawable, gaps, longest, points: x.map((dx, i) =>
+    [t[i] === null ? null : (a += t[i]), (b += dx) / 10, (c += z[i]) / 10, Number(flags[i])]) };
+});
+let plotted = [];
+function drawPlot() {
+  const slot = slotSel(), vehicle = vehicleSel(), note = $("track-note");
+  const selected = tracks.filter(t => vehicle !== null ? t.vehicle === vehicle : slot !== null && D.vehicles[t.vehicle][OWNER] === slot);
+  note.replaceChildren(); plotted = []; $("hover").textContent = "";
+  if (vehicle === null && slot === null) note.append(el("span", "Select a player or a vehicle.", "note"));
+  else if (!selected.length) note.append(el("span", "No movement sample is available for this selection.", "na"));
+  for (const t of selected) {
+    const line = el("div"); line.append(who(null, t.vehicle), `: ${t.samples} samples`);
+    if (t.points.length) line.append(`, ${clock(t.points[0][0])} to ${clock(t.points.at(-1)[0])}, ${t.gaps} gaps over 5 s, longest ${(t.longest / 1000).toFixed(1)} s`);
+    if (t.drawable < t.samples) line.append(el("span", `, ${t.samples - t.drawable} without a usable position`, "bad"));
+    note.append(line);
+  }
+  const drawn = selected.filter(t => t.points.length), all = drawn.flatMap(t => t.points);
+  const { g, w, h, fg, color } = canvas("plot", all.length ? 360 : 24);
+  if (!all.length) return;
+  let [x0, x1, z0, z1] = [Infinity, -Infinity, Infinity, -Infinity];
+  for (const p of all) { x0 = Math.min(x0, p[1]); x1 = Math.max(x1, p[1]); z0 = Math.min(z0, p[2]); z1 = Math.max(z1, p[2]); }
+  const pad = 46, inner = Math.max(w - 2 * pad, 1);
+  const scale = Math.min(inner / Math.max(x1 - x0, 10), (h - 2 * pad) / Math.max(z1 - z0, 10));
+  const X = x => w / 2 + (x - (x0 + x1) / 2) * scale, Z = z => h / 2 - (z - (z0 + z1) / 2) * scale;
+  const step = niceStep(inner / scale, 6);
+  const xAt = px => (px - w / 2) / scale + (x0 + x1) / 2, zAt = pz => (h / 2 - pz) / scale + (z0 + z1) / 2;
+  // Bounded, whatever the coordinates are.
+  const ticks = (from, more) => Array.from({ length: 40 }, (_, i) => (Math.ceil(from / step) + i) * step).filter(more);
+  for (const v of ticks(xAt(pad), v => X(v) < w)) {
+    g.fillStyle = color("--soft"); g.fillRect(X(v), 0, 1, h - 18);
+    g.fillStyle = fg; g.textAlign = "center"; g.fillText(+v.toFixed(3), X(v), h - 9);
+  }
+  g.textAlign = "left";
+  for (const v of ticks(zAt(h - 24), v => Z(v) > 16)) {
+    g.fillStyle = color("--soft"); g.fillRect(pad, Z(v), w, 1);
+    g.fillStyle = fg; g.fillText(+v.toFixed(3), 4, Z(v));
+  }
+  g.fillText("raw world z (m)", 4, 8); g.textAlign = "right"; g.fillText("raw world x (m)", w - 4, h - 26); g.textAlign = "left";
+  for (const t of drawn) {
+    for (const p of t.points) {
+      g.fillStyle = p[3] % 2 ? color("--orange") : fg;
+      g.beginPath(); g.arc(X(p[1]), Z(p[2]), 1.4, 0, 7); g.fill();
+      plotted.push([X(p[1]), Z(p[2]), p, t.vehicle]);
+    }
+    g.strokeStyle = g.fillStyle = color("--blue"); g.lineWidth = 2;
+    for (const [p, what] of [[t.points[0], "first"], [t.points.at(-1), "last"]]) {
+      g.strokeRect(X(p[1]) - 4, Z(p[2]) - 4, 8, 8);
+      g.fillText(`${what} ${p[0] === null ? "untimed" : clock(p[0]).slice(0, -4)}`, X(p[1]) + 8, Z(p[2]) + (what === "first" ? -8 : 8));
+    }
+  }
+  g.strokeStyle = color("--red");
+  const inPlot = new Set(drawn.map(t => t.vehicle));
+  for (const [v, , , , motion] of D.snapshots[$("time").value][3]) if (inPlot.has(v))
+    for (const [, [x, , z]] of motion) if (x !== null && z !== null) {
+      g.beginPath(); g.moveTo(X(x) - 9, Z(z)); g.lineTo(X(x) + 9, Z(z)); g.moveTo(X(x), Z(z) - 9); g.lineTo(X(x), Z(z) + 9); g.stroke();
+    }
+}
+const CARRIERS = ["aircraft", "ground F074", "ground F073"];
+$("plot").onmousemove = ev => {
+  let best = null, d = 144;
+  for (const q of plotted) { const n = (q[0] - ev.offsetX) ** 2 + (q[1] - ev.offsetY) ** 2; if (n < d) { best = q; d = n; } }
+  $("hover").textContent = best ? `${clock(best[2][0])}, x ${best[2][1].toFixed(1)}, z ${best[2][2].toFixed(1)}, ${CARRIERS[best[2][3] >> 1]}, ${best[2][3] % 2 ? "reconstructed" : "observed"}, ${short(best[3])}` : "";
+};
+
+// World state.
+function drawWorld() {
+  const [at, status, counts, vehicles, players, holders] = D.snapshots[$("time").value];
+  const slot = slotSel(), vehicle = vehicleSel();
+  $("time-text").textContent = clock(at); $("time").setAttribute("aria-valuetext", clock(at)); $("time-text").title = status;
+  $("counts").textContent = `${counts[1]} vehicles among ${counts[0]} entities: ${counts[2]} alive, ${counts[3]} dead, ${counts[4]} without a state, ${counts[5]} without movement. ${status}.`;
+  const current = new Map(players.filter(p => p[2] !== null).map(p => [p[2], p]));
+  const t = $("world-vehicles");
+  t.replaceChildren(tr(["Vehicle", "State", "Recorded position (x, y, z)"], "th"));
+  for (const [s, what, v, a] of players) if (v === null && vehicle === null && (slot === null || s === slot)) {
+    const cell = el("span"); cell.append(who(holderAt(s, holders), null), `: ${what}`);
+    t.append(tr([cell, age(a), ""]));
+  }
+  for (const [i, owner, state, claim, motion] of vehicles) {
+    if ((slot !== null && owner !== slot) || (vehicle !== null && i !== vehicle)) continue;
+    const name = el("span"), p = current.get(i), h = owner === null ? null : holderAt(owner, holders);
+    name.append(who(h, i));
+    if (p) name.append(" current", age(p[3])); else if (claim) name.append(el("span", ` claim ${claim.toLowerCase()}`, "old"));
+    const life = state ? el("span", state[0]) : na();
+    if (state) life.append(age(state[1]));
+    const where = motion.length ? el("span") : na();
+    for (const [carrier, xyz, relative, rec, a] of motion) {
+      const line = el("div", `${xyz.map(c => c === null ? "unavailable" : c.toFixed(1)).join(", ")} ${carrier}, `);
+      line.append(el("span", rec ? "reconstructed" : "observed", rec ? "rec" : ""), age(a), relative ? ", y lacks the level height" : "");
+      where.append(line);
+    }
+    t.append(tr([name, life, where]));
+  }
+}
+
+// Players: latest reflected value, and the results value where it differs.
+function drawPlayers() {
+  const R = D.results, note = $("results-note");
+  note.textContent = R === null ? "Last reflected values. The visited parts carry no results."
+    : `Last reflected values. ${R[1] ? "Final results" : "Interim results, not final,"} from part ${R[0]} are shown where they differ.${R[4] ? ` ${R[4]} result rows omitted beyond the report limit.` : ""}`;
+  if (R && !R[1]) note.className = "bad";
+  const used = D.stats.map((_, k) => k).filter(k => D.players.some(p => p[3][k] || p[4]?.[k]) || R?.[3].some(r => r[1][k]));
+  const table = $("players");
+  table.append(tr(["Player", "Slot", "Team", "Results", ...used.map(k => D.stats[k])], "th"));
+  for (const [slot, team, displaced, reflected, results, name] of D.players) {
+    const cells = used.map(k => {
+      const a = reflected[k], b = results ? results[k] : null;
+      if (b === null || a === b) return or(a);
+      return el("span", `${a ?? "unavailable"} (results ${b})`, "bad");
+    });
+    const compared = results ? results.filter(v => v !== null).length : 0;
+    const equal = results ? results.filter((v, k) => v !== null && v === reflected[k]).length : 0;
+    const player = el("span"), b = el("button", undefined, slot === D.recorder ? "who self" : "who");
+    b.append(el("bdi", name ?? `Player ${slot}`)); b.onclick = () => select(slot, "");
+    player.append(b, slot === D.recorder ? " (recorder)" : "", displaced ? " (replaced later)" : "");
+    const row = tr([player, slot, or(team), results ? `${equal} of ${compared} equal` : na(), ...cells]);
+    if (slot === D.recorder) row.style.background = "var(--me)";
+    table.append(row);
+  }
+  for (const [team, values] of R ? R[3] : [])
+    table.append(tr([el("span", "not joined", "na"), "", or(team), "results only", ...used.map(k => or(values[k]))]));
+  const hidden = D.stats.filter((_, k) => !used.includes(k));
+  if (hidden.length) note.title = `Zero or unavailable for everyone: ${hidden.join(", ")}`;
+}
+
+function update() {
+  filter(); first = 0; if (!shown.includes(marked)) marked = null;
+  if (marked !== null) first = Math.floor(shown.indexOf(marked) / PAGE) * PAGE;
+  drawList(marked !== null); drawLanes(); drawPlot(); drawWorld();
+}
+function setup() {
+  D.warnings.forEach(w => $("warnings").append(el("p", w)));
+  const info = new Map(D.overview);
+  $("title").textContent = info.get("Mission");
+  $("facts").textContent = `${info.get("Level")}, ${D.end === null ? "duration unavailable" : clock(D.end).slice(0, -4)}, recorded by ${D.recorder === null ? "the server" : "player slot " + D.recorder}${D.names ? "" : ", names and chat text hidden"}`;
+  $("overview").append(tr(["Last recorded time", D.end === null ? na() : `${D.end} ms packet clock`]), ...D.overview.map(r => tr(r)));
+  $("issues").append(tr(["Missing context", "Count"], "th"), ...(D.issues.length ? D.issues.map(r => tr(r)) : [tr(["none", ""])]));
+  const slots = new Set([...D.players.map(p => p[0]), ...D.holders.map(h => h[0])]);
+  D.rows.forEach(r => r[SLOTS].forEach(s => slots.add(s)));
+  D.vehicles.forEach(v => v[OWNER] !== null && slots.add(v[OWNER]));
+  const recorded = new Map();
+  for (const [s, name] of D.holders) if (name !== null) recorded.set(s, (recorded.get(s) ?? new Set()).add(name));
+  const names = s => recorded.has(s) ? `${[...recorded.get(s)].join(" / ")}, slot ${s}` : `Player ${s}`;
+  $("slot").append(option("", "All"), ...[...slots].sort((a, b) => a - b).map(s => option(s, names(s) + (s === D.recorder ? " (recorder)" : ""))));
+  fillVehicles();
+  $("time").max = D.snapshots.length - 1; $("time").value = D.snapshots.length - 1;
+  $("slot").onchange = () => { fillVehicles(); update(); };
+  $("vehicle").onchange = $("search").oninput = update;
+  $("clear").onclick = () => { $("search").value = ""; boxes.forEach((b, k) => b.checked = D.categories[k][1] === 1); select("", ""); };
+  $("go").onclick = goTo; $("at").onkeydown = ev => { if (ev.key === "Enter") goTo(); };
+  $("time").oninput = () => { hideTip(); drawWorld(); drawLanes(); drawPlot(); };
+  $("prev").onclick = () => { first -= PAGE; drawList(); };
+  $("next").onclick = () => { first += PAGE; drawList(); };
+  $("list").onscroll = hideTip;
+  addEventListener("keydown", ev => { if (ev.key === "Escape") hideTip(); });
+  addEventListener("resize", () => { drawLanes(); drawPlot(); });
+  drawTotals(); drawPlayers(); update();
+}
+setup();
+</script>
+</body>
+</html>

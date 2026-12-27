@@ -1,0 +1,128 @@
+# Reconstruction semantics
+
+This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.0/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
+
+## Principles
+
+- A recording is read once, from part 0 along its continuation links.
+- Only recorded observations change the state. Nothing is interpolated, extrapolated or guessed.
+- Every state value, event, track point and timeline entry names its source packet.
+- `Provenance::Observed` means decoded from one complete record. `Provenance::Reconstructed` means recovered from a delta, a join or two recorded values.
+- A missing value is `None`. Gaps are counted in `Coverage` and `Timeline::issues`.
+
+## Time
+
+Times are packet-clock milliseconds. Packets without a clock are marked, not placed at zero. A cutoff includes every packet at that time.
+
+`CutoffStatus` tells whether a requested time could be located. A time beyond the end, an incomplete tail or a clock that goes backwards gives no state. `Observation::freshness` separates a value recorded at the cutoff from a last known one and gives its age.
+
+## Identity
+
+| Identity | Meaning |
+|---|---|
+| `Episode` | A full ECS entity ID and the packet that created it. IDs can be reused, so the ID alone is not enough. |
+| `PlayerSlot` | A slot of this recording. Not a person or an account. Another account can take the slot later. |
+| `UnitIndex` | An index in the unit table. Messages and motion records use it. It is resolved against the live bindings at the packet. |
+
+An entity episode is a period of visibility. Its start and end are not necessarily a spawn and a death. A reference that names no single live episode keeps the reason, such as `Unbound`, `Ambiguous` or `NotObserved`.
+
+## Vehicles and players
+
+UnitStorage identifies an entity as a vehicle and gives its model, type and owner claim. Models are recorded native paths. Some vehicles are placeholders with the model `dummy_plane`.
+
+`Association::Resolved` needs three agreeing records:
+
+- the player's reference names the live episode,
+- the vehicle's owner claim names the slot,
+- the vehicle claims to be its owner's current one.
+
+A reference can arrive before its vehicle. It then stays pending and binds to the first creation of exactly that ID.
+
+An owner claim is not proof of control. A missing owner does not mean that a vehicle is AI.
+
+## Lifecycle
+
+`UnitState` holds the recorded state. Values of 2 or more count as dead.
+
+| Event | Meaning |
+|---|---|
+| `VehicleIdentified` | A vehicle entity appeared in the recording. |
+| `UnitStatusObserved` | The first or a changed state. |
+| `VehicleDied` | The state changed from alive to dead. |
+| `VehicleRevived` | The state changed from dead to alive in the same entity. |
+| `VehicleRemoved` | The entity left the recording. Not a death. |
+
+A vehicle whose first recorded state is dead has no `VehicleDied`. This is common in client recordings. `Metric::VehicleFirstObservedDead` counts it.
+
+A dead vehicle can stay in the world and keep moving. Its owner can still refer to it.
+
+## Movement
+
+Tracks hold recorded samples of three carriers. These are the aircraft record and the ground messages `0xF074` and `0xF073`. Their histories are never merged.
+
+Packed ground positions lack the height datum of the level. `PositionFrame::DatumRelativeHeight` marks them. A sample is what the recording holds, not what the game displayed. The optional pose block of a ground record is left to the parser, in `wrpl::ground_sync::Motion::poses`.
+
+## Gameplay timeline
+
+Entries are recorded messages, lifecycle and reference changes, or differences between two snapshots. They are in packet order and never linked to each other. A kill, a death and a counter change stay separate entries.
+
+`GameplayEvent::repeat_of` marks an identical message at the same packet clock. Repeats are kept.
+
+Server recordings give post-hit health as a 4-bit grade. Exact values come only from `ClientHit` in client recordings. A change inside one grade is not visible.
+
+### Comparing counts
+
+Each kind counts something different, so totals are not expected to agree. Below, a *life* is one vehicle between two respawn messages or revivals.
+
+| Count | What it is |
+|---|---|
+| `VehicleIdentified` | Vehicle entities, including placeholders and mission units |
+| `UnitStatusObserved` | First and changed states, including those also listed as died or revived |
+| `VehicleDied` | Lives that ended while a living state was known |
+| `UnitRespawned` | Spawns of any unit. The message can precede the creation of its entity. |
+| `Kill` | Kill messages. The victim can be a mission unit or a projectile. |
+| `UnitDead` | Death notices. Aircraft can receive several per death. |
+| `Hit` | Hit contexts. Not every hit is recorded. |
+| `DamageChanged` | Differing health snapshots, not hits |
+
+Measured on 65 recordings:
+
+- 2,678 of 2,695 dead lives of owned vehicles have exactly one Kill. The other 17 have none.
+- 320 of 678 dead lives of vehicles without an owner have no Kill.
+- Server recordings usually hold two identical copies of a hit context. A copy of a hit that lowered a part describes the same hit, because its exact health before the hit is unchanged.
+- `deaths` rose within 1 s for 2,620 of 2,674 Kills of owned vehicles, where one account held the slot. 28 others happened in the last 15 s. The remaining 26 victims were drones, launchers and radars that no player reference named. A dead owned vehicle is therefore not evidence of a player's death.
+
+### Unexplained differences
+
+- Why many mission units die without a Kill. In one recording most of these deaths come in pairs from both teams about 5 s apart.
+- Why a kill counter rose 40 times without a Kill credited to that slot. Another Kill was recorded at most 100 ms earlier each time.
+- Why 26 credited Kills of mission ground units did not raise the credited counter.
+- Why 17 owned vehicles died without a Kill.
+- Why aircraft receive further death notices.
+
+Use the final statistics for scores and player deaths. No count gives a complete number of hits or shots.
+
+## Statistics and results
+
+`PlayerRecord` holds the latest recorded counters of one account at one slot. `Report::final_results` reads the results section of the last visited part that has one. Results of earlier parts are neither read nor checked. `FinalResults::join` finds the record of each row, only by a unique positive account ID.
+
+`FinalResults::is_final` is false when the results come from an earlier part or the recording is incomplete. They are then an earlier snapshot.
+
+## Incomplete recordings
+
+| Case | Behavior |
+|---|---|
+| A part is missing | The pass stops before the gap. `Report::reached_end` is false. `Report::completion` names the missing part in its outcome and lists later parts as unvisited. |
+| Part 0 is missing | The pass visits no part and the state is empty. |
+| A file is cut off inside its packets | There is no report. If the header places results beyond the end of the file, `Recording::from_paths` already fails, and the CLI names the input by its position. Otherwise the pass fails, and `RecordingError` names the part and the last packet read. Leave the damaged last part out to get the state before it. |
+| A file is cut off inside its results | The state is complete. If no later visited part has a results section, `Report::final_results` fails and the CLI exits with status 3. Otherwise the damage is not reported. |
+| The packet clock goes backwards | The final state remains. States at requested times are withdrawn. |
+| A payload does not decode | It is counted as an issue. The pass continues. |
+
+`Report::is_clean` is false for a missing part and for a clock that goes backwards. It ignores payloads that do not decode, and the CLI still exits with status 0 for them. Check `Coverage::issues` and `Timeline::issues`.
+
+`RecordingError::is_truncated` tells that data ended before a recorded length. A damaged length in a complete file looks the same.
+
+### Seek entry
+
+Server recordings contain seek snapshots. `reconstruct_from_seek` starts at one of them. The snapshot holds player references and reflected unit states, but no entities, vehicles or motion. The report is always partial and each summary carries `StateScope::SinceSeekEntry`. Use it to inspect a snapshot, not to get a world state.
