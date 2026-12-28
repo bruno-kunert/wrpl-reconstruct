@@ -311,6 +311,7 @@ impl<T> Cutoff<T> {
 fn hide<T>(cutoffs: &mut [Cutoff<T>], time: u32) {
     if let Some(last) = cutoffs.last_mut()
         && last.requested_ms == time
+        && last.status != CutoffStatus::BeforeEntry
     {
         last.status = CutoffStatus::MissingPart;
         last.state = None;
