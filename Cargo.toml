@@ -13,8 +13,8 @@ exclude = [".github/", "docs/images/"]
 publish = false
 
 [dependencies]
-# The parser at tag v0.2.0. crates.io has an unrelated crate named `wrpl`.
-wrpl = { version = "0.2.0", git = "https://github.com/bruno-kunert/wrpl.git", rev = "4113aba8ad5c7fd1c3477dd3052f222b12e027a8" }
+# The parser at tag v0.2.1. crates.io has an unrelated crate named `wrpl`.
+wrpl = { version = "0.2.1", git = "https://github.com/bruno-kunert/wrpl.git", rev = "078b3b95ced8af9348a053825baf60b84813cf4c" }
 
 [dev-dependencies]
 # Encodes the packet streams of synthetic recordings.

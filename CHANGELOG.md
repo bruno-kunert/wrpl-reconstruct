@@ -30,7 +30,7 @@ These errors need a recording with a part missing in the middle or a very low `m
 | Literals of `Timeline` | End them with `..Timeline::default()`. The field `ended` is new |
 | Low `max_timeline_events` | Records of replaced accounts now count with each of their statistics. More of them can be omitted |
 
-The `player_timeline` example now uses the player histories and prints another format. The CLI has no new options.
+The parser is now WRPL 0.2.1. A crate that also depends on it directly needs the same `rev`. The `player_timeline` example now uses the player histories and prints another format. The CLI has no new options.
 
 ## 0.1.0
 

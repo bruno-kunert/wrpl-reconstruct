@@ -6,7 +6,7 @@ Offline state reconstruction for War Thunder WRPL recordings. One pass over a lo
 
 ## Relationship to WRPL
 
-[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.2.0 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
+[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.2.1 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
 
 Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A separate `wrpl` dependency has other types, even at the same version.
 

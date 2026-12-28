@@ -1,6 +1,6 @@
 # Reconstruction semantics
 
-This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.0/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
+This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.1/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
 
 ## Principles
 

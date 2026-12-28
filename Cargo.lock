@@ -63,8 +63,8 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "wrpl"
-version = "0.2.0"
-source = "git+https://github.com/bruno-kunert/wrpl.git?rev=4113aba8ad5c7fd1c3477dd3052f222b12e027a8#4113aba8ad5c7fd1c3477dd3052f222b12e027a8"
+version = "0.2.1"
+source = "git+https://github.com/bruno-kunert/wrpl.git?rev=078b3b95ced8af9348a053825baf60b84813cf4c#078b3b95ced8af9348a053825baf60b84813cf4c"
 dependencies = [
  "flate2",
  "ruzstd",
