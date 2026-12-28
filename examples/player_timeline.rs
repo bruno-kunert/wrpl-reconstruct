@@ -1,113 +1,118 @@
-//! Vehicles, kills and statistics of one session-local player slot.
+//! What a recording says about the player of one slot, in its order.
 //!
 //! Usage: `player_timeline SLOT PART.wrpl...`
+//!
+//! Each line has the time, the kind of evidence, the player's vehicle and the
+//! event. Frequent events are only counted.
 
 use std::error::Error;
 
-use wrpl_reconstruct::timeline::GameplayKind;
+use wrpl_reconstruct::players::{Player, PlayerEvent as E};
+use wrpl_reconstruct::weapons::Firing;
 use wrpl_reconstruct::wrpl::{Limits, recording::Recording};
-use wrpl_reconstruct::{Episode, EventKind, Options, PlayerSlot, RecordingError, reconstruct};
+use wrpl_reconstruct::{Episode, Options, PlayerSlot, RecordingError, Report, reconstruct};
 
 const USAGE: &str = "usage: player_timeline SLOT PART.wrpl...";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let slot = args
-        .next()
-        .and_then(|a| a.to_str()?.parse().ok())
-        .map(PlayerSlot)
-        .ok_or(USAGE)?;
+    let slot = args.next().and_then(|a| a.to_str()?.parse().ok());
+    let slot = PlayerSlot(slot.ok_or(USAGE)?);
     if args.len() == 0 {
         return Err(USAGE.into());
     }
     let recording = Recording::from_paths(args, Limits::default())
         .map_err(|e| RecordingError::from(e).to_string())?;
     let options = Options {
+        // Required for player histories.
         max_timeline_events: 1_000_000,
+        // Optional: firing and projectiles.
+        max_weapon_observations: 10_000_000,
+        max_projectile_samples: 2_000_000,
         ..Options::default()
     };
     let report = reconstruct(&recording, options).map_err(|e| e.to_string())?;
-    let timeline = report.timeline.as_ref().ok_or("timeline not requested")?;
-    if !report.reached_end() {
-        println!("incomplete recording: {:?}", report.completion.outcome);
+    let combat = report.combat();
+    let players = combat.players().ok_or("requested above")?;
+    let of_slot = players.of_slot(slot);
+    if of_slot.is_empty() {
+        let known: Vec<u16> = players.list().iter().map(|p| p.id.slot.0).collect();
+        return Err(format!("nothing about slot {}, known: {known:?}", slot.0).into());
     }
-    if timeline.player_history(slot).next().is_none() {
-        let known: Vec<u16> = timeline.players.iter().map(|p| p.slot.0).collect();
-        return Err(format!("no entry names slot {}, player slots: {known:?}", slot.0).into());
+    // One player for each account that held the slot.
+    for player in of_slot {
+        print(&report, player);
     }
-    let vehicle = |episode: Episode| {
-        let model = report.vehicle(episode).and_then(|v| v.model.as_deref());
-        format!(
-            "{episode} {}",
-            model.unwrap_or(b"unavailable").escape_ascii()
-        )
-    };
+    if !players.sources.are_whole() {
+        println!("records can be missing: {:?}", players.sources);
+    }
+    Ok(())
+}
 
-    // The history also holds entries about vehicles whose owner claim names the
-    // slot, so a reference in it can belong to another slot.
-    let credited = Some(i32::from(slot.0));
+fn print(report: &Report, player: &Player<'_>) {
+    println!("player {}", player.id);
     let mut other = 0;
-    for entry in timeline.player_history(slot) {
-        let text = match &entry.kind {
-            GameplayKind::Lifecycle {
-                event:
-                    EventKind::OwnedUnitObserved {
-                        slot: by,
-                        entity,
-                        episode,
-                    },
-                ..
-            } if *by == slot => match (entity.0, episode) {
-                (0, _) => "vehicle reference cleared".to_owned(),
-                (_, Some(episode)) => format!("references vehicle {}", vehicle(*episode)),
-                (_, None) => format!(
-                    "references {}:{}, not live",
-                    entity.index(),
-                    entity.generation()
-                ),
+    for entry in &player.history {
+        // An identical copy of a message.
+        if entry.repeat_of().is_some() {
+            other += 1;
+            continue;
+        }
+        // An older vehicle of the player can still cause records.
+        let own = entry
+            .vehicle
+            .map_or("slot".to_owned(), |v| model(report, v));
+        let text = match entry.event {
+            E::VehicleEstablished { .. } => format!("vehicle {own}"),
+            E::Respawned(_) => format!("respawn of {own}"),
+            E::VehicleDied(state) => format!("{own} is {state:?}"),
+            E::Fired(shot) => match shot[0].value {
+                Firing::Launch { .. } => "launch message".to_owned(),
+                _ => {
+                    other += 1;
+                    continue;
+                }
             },
-            GameplayKind::Lifecycle {
-                event: EventKind::OwnedUnitBound { slot: by, episode },
-                ..
-            } if *by == slot => format!("referenced vehicle created: {}", vehicle(*episode)),
-            // Includes a vehicle first observed dead, which has no death event.
-            GameplayKind::Lifecycle {
-                event: EventKind::UnitStatusObserved { episode, state },
-                ..
-            } => format!("owned vehicle {episode} observed {state:?}"),
-            GameplayKind::Lifecycle {
-                event: EventKind::VehicleRemoved { episode, .. },
-                ..
-            } => format!("owned vehicle {episode} removed"),
-            GameplayKind::Kill(kill) if kill.offender_player == credited => {
-                "credited with a kill".to_owned()
+            E::ProjectileLaunched(p) => format!("launched {:?} {}", p.class, p.episode),
+            E::ProjectileExploded(p, _) => format!("{} exploded", p.episode),
+            E::HitDealt(hit, _) => {
+                let victim = hit.victim.episode().map(|v| model(report, v));
+                format!("hit {}", victim.unwrap_or("an unknown unit".to_owned()))
             }
-            GameplayKind::Kill(_) => "named in a kill".to_owned(),
-            GameplayKind::StatChanged {
+            E::HitReceived(_) => format!("{own} was hit"),
+            E::KillCredited(_) => "credited with a kill".to_owned(),
+            E::VehicleKilled(_) => format!("{own} was killed"),
+            E::Statistic {
                 stat,
                 before,
                 after,
-                ..
             } => format!("{stat:?} {before} to {after}"),
             _ => {
                 other += 1;
                 continue;
             }
         };
-        match entry.time_ms() {
-            Some(ms) => println!("{ms:>8} ms  {text}"),
-            None => println!(" untimed     {text}"),
-        }
+        let time = match entry.time_ms() {
+            Some(ms) => format!("{:.3}", f64::from(ms) / 1000.0),
+            None => "untimed".to_owned(),
+        };
+        let vehicle = match entry.current {
+            Ok(vehicle) => vehicle.to_string(),
+            Err(gap) => format!("({gap:?})"),
+        };
+        let doubt = match entry.unconfirmed {
+            true => " [perhaps another account since the missing part]",
+            false => "",
+        };
+        let basis = format!("{:?}", entry.event.basis());
+        println!("{time:>9}  {basis:<10}  {vehicle:<12}  {text}{doubt}");
     }
-    println!(
-        "{other} other entries, {} omitted for all players",
-        timeline.omitted_events
-    );
-    for (issue, detail) in &report.coverage.issues {
-        println!("issue {issue:?}: {}", detail.count);
-    }
-    for (issue, count) in &timeline.issues {
-        println!("timeline issue {issue:?}: {count}");
-    }
-    Ok(())
+    println!("{other} other entries");
+}
+
+/// The last part of the recorded model path.
+fn model(report: &Report, vehicle: Episode) -> String {
+    let path = report.vehicle(vehicle).and_then(|v| v.model.as_deref());
+    let name = path.and_then(|p| p.rsplit(|&b| b == b'/').next());
+    name.unwrap_or(b"unknown model").escape_ascii().to_string()
 }

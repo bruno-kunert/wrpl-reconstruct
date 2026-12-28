@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use counts::Counts;
 use story::Story;
 use wrpl_reconstruct::stats::{FinalResults, PlayerRecord, ResultRow, Stat};
-use wrpl_reconstruct::wrpl::recording::{PartSource, Recording};
+use wrpl_reconstruct::wrpl::recording::{PartSource, Recording, StreamOutcome};
 use wrpl_reconstruct::{
     Association, CutoffStatus, Episode, Freshness, GroundSource, Issue, Motion, Options,
     PositionFrame, Provenance, Report, Track, WorldState,
@@ -343,7 +343,13 @@ fn write_overview<S: PartSource>(
     write!(out, ",\"overview\":{}", list(rows))?;
 
     let mut warnings = Vec::new();
-    if !report.reached_end() {
+    for gap in &report.part_gaps {
+        warnings.push(format!(
+            "Parts between {} and {} are missing. No identity from before them is known after them.",
+            gap.from_part, gap.to_part
+        ));
+    }
+    if done.outcome != StreamOutcome::Completed || !done.unvisited_ordinary_parts.is_empty() {
         warnings.push(format!(
             "Incomplete recording ({:?}, unvisited parts {:?}). Everything after the last visited packet is missing.",
             done.outcome, done.unvisited_ordinary_parts,
@@ -603,9 +609,11 @@ struct Players<'a> {
 
 impl<'a> Players<'a> {
     fn new(report: &'a Report, results: Option<&'a FinalResults>) -> Self {
-        let all: &[PlayerRecord] = report.timeline.as_ref().map_or(&[], |t| &t.players);
+        let timeline = report.timeline.as_ref();
+        let all: &[PlayerRecord] = timeline.map_or(&[], |t| &t.players);
         let rows = results.map_or(&[][..], |r| &r.rows);
-        let joined = results.map_or(Vec::new(), |r| r.join(all));
+        let joined = results.zip(timeline).map(|(r, t)| r.join(t));
+        let joined = joined.unwrap_or_else(|| vec![None; rows.len()]);
         let mut row_of = vec![None; all.len()];
         let mut unjoined = Vec::new();
         for (row, record) in rows.iter().zip(joined) {

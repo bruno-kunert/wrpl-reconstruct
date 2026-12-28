@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use wrpl::recording::{PartSource, Recording};
+use wrpl::blk::Value;
+use wrpl::recording::{PacketProvenance, PartSource, Recording};
 use wrpl::reflection::PlayerStat;
 use wrpl::results;
 
-use crate::{PlayerSlot, RecordingError, Report};
+use crate::timeline::{Timeline, TimelineIssue};
+use crate::{Observation, PlayerSlot, RecordingError, Report};
 
 /// Limit on [`FinalResults::rows`]. A session has at most 2,047 player slots.
 pub const MAX_RESULT_ROWS: usize = 4096;
@@ -135,8 +137,23 @@ pub struct PlayerRecord {
     /// Variable 9.
     pub team: Option<u8>,
     pub stats: BTreeMap<Stat, i32>,
+    /// Where each of `stats` was observed. The changes between are timeline
+    /// entries.
+    pub observed: BTreeMap<Stat, StatObserved>,
+    /// The packet in which this account replaced another one at the slot.
+    pub since: Option<PacketProvenance>,
+    /// Number of accounts that the slot had before.
+    pub occupancy: u32,
     /// A later account replaced this one at the slot.
     pub displaced: bool,
+}
+
+/// The observations of one statistic of one account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatObserved {
+    pub first: Observation<i32>,
+    /// The latest packet that carried the statistic, changed or not.
+    pub latest: PacketProvenance,
 }
 
 impl PlayerRecord {
@@ -147,6 +164,9 @@ impl PlayerRecord {
             name: None,
             team: None,
             stats: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            since: None,
+            occupancy: 0,
             displaced: false,
         }
     }
@@ -161,14 +181,30 @@ pub struct ResultRow {
     pub values: BTreeMap<Stat, i32>,
 }
 
+/// `status` of a results DataBlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultStatus {
+    Success,
+    /// The team did not win. Both teams can fail.
+    Fail,
+    /// Another text, which no known recording has.
+    Other,
+}
+
 /// Results of the last visited part that carries a results DataBlock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalResults {
     pub part: u16,
     /// Whether the traversal reached the end of the recording and its last
     /// part carries these results. Otherwise they are an interim snapshot that
-    /// can lack later statistic changes, for example because a part is missing.
+    /// can lack later statistic changes, for example because the last part is
+    /// missing.
     pub is_final: bool,
+    /// `status`. In a client recording the result of the recorder's team. In a
+    /// server recording it is `Success` at the end of nearly every match and says nothing
+    /// about the teams. `None` if there is none, for example because the recorder
+    /// left before the end.
+    pub status: Option<ResultStatus>,
     pub rows: Vec<ResultRow>,
     /// Rows beyond [`MAX_RESULT_ROWS`], which are not kept.
     pub omitted_rows: usize,
@@ -212,6 +248,12 @@ impl Report {
         let Some(last) = recording.last_results(&self.completion).map_err(failed)? else {
             return Ok(None);
         };
+        let status = match last.blk.root().param(b"status") {
+            Some(Value::Str(b"success")) => Some(ResultStatus::Success),
+            Some(Value::Str(b"fail")) => Some(ResultStatus::Fail),
+            Some(_) => Some(ResultStatus::Other),
+            None => None,
+        };
         let mut players = results::players(&last.blk);
         let rows = players
             .by_ref()
@@ -227,7 +269,8 @@ impl Report {
             .collect();
         Ok(Some(FinalResults {
             part: last.part,
-            is_final: last.from_last_visited_part && self.reached_end(),
+            is_final: last.from_last_visited_part && self.tail_is_complete(),
+            status,
             rows,
             omitted_rows: players.count(),
         }))
@@ -235,13 +278,21 @@ impl Report {
 }
 
 impl FinalResults {
-    /// The index in `players` of each row's record, in row order: the unique
-    /// record (current or displaced) of the row's positive account ID. Names,
-    /// slots and nonpositive IDs are never used.
-    pub fn join(&self, players: &[PlayerRecord]) -> Vec<Option<usize>> {
+    /// The index in [`Timeline::players`] of each row's record, in row order: the
+    /// unique record (current or displaced) of the row's positive account ID.
+    /// Names, slots and nonpositive IDs are never used. If a record is omitted
+    /// ([`TimelineIssue::PlayerRecordOmitted`]), it could be another one of any
+    /// account, so none is unique.
+    pub fn join(&self, timeline: &Timeline) -> Vec<Option<usize>> {
+        if timeline
+            .issues
+            .contains_key(&TimelineIssue::PlayerRecordOmitted)
+        {
+            return vec![None; self.rows.len()];
+        }
         // `None` for an account with several records.
         let mut accounts = HashMap::<i64, Option<usize>>::new();
-        for (i, player) in players.iter().enumerate() {
+        for (i, player) in timeline.players.iter().enumerate() {
             if let Some(id) = player.account_id.filter(|&id| id > 0) {
                 accounts
                     .entry(id)

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::PartGap;
 use wrpl::ecs::EntityId;
 use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{aircraft, ground_sync};
@@ -24,8 +25,73 @@ pub enum Provenance {
     Reconstructed,
 }
 
+/// A moment of a recording, for lookups of a state. If the packet clock goes
+/// backwards, only a packet names one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// After this packet.
+    Packet(u64),
+    /// After the last packet with a clock up to this time in milliseconds. A
+    /// change in a packet without a clock can leave the value open.
+    Time(u32),
+}
+
+/// A packet without a clock can be before or after a time.
+pub(crate) struct Untimed;
+
+impl Moment {
+    /// Whether a packet is up to this moment.
+    pub(crate) fn includes(self, at: PacketProvenance) -> Result<bool, Untimed> {
+        match self {
+            Self::Packet(packet) => Ok(at.stream_packet_index <= packet),
+            Self::Time(time) => replay_time(at).map(|ms| ms <= time).ok_or(Untimed),
+        }
+    }
+
+    /// The last of some values in packet order up to this moment. A value without
+    /// a packet (`of`) is from before the first one.
+    pub(crate) fn latest<T>(
+        self,
+        values: &[T],
+        of: impl Fn(&T) -> Option<PacketProvenance>,
+    ) -> Result<Option<&T>, Untimed> {
+        let is_past = |value: &T| of(value).map_or(Ok(true), |at| self.includes(at));
+        let includes = |value: &T| is_past(value).unwrap_or(false);
+        let next = match self {
+            Self::Packet(_) => values.partition_point(includes),
+            Self::Time(_) => values.iter().rposition(includes).map_or(0, |i| i + 1),
+        };
+        if let Some(later) = values.get(next) {
+            is_past(later)?;
+        }
+        Ok(next.checked_sub(1).map(|i| &values[i]))
+    }
+
+    /// Whether this is before a missing part and not also a time after it.
+    pub(crate) fn is_before(self, gap: &PartGap) -> bool {
+        match self {
+            Self::Packet(packet) => gap.next.is_none_or(|at| packet < at.stream_packet_index),
+            Self::Time(time) => {
+                gap.last_ms.is_some_and(|last| time <= last)
+                    && gap.lowest_ms.is_none_or(|next| time < next)
+            }
+        }
+    }
+
+    /// Whether this is a time in a missing part, or one that the packets on both
+    /// sides have.
+    pub(crate) fn is_in_gap(self, gap: &PartGap) -> bool {
+        let Self::Time(time) = self else {
+            return false;
+        };
+        let before = gap.last_ms.is_some_and(|last| time <= last);
+        let after = gap.lowest_ms.is_some_and(|next| next <= time);
+        before == after
+    }
+}
+
 /// A value with the packet that supplied it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation<T> {
     pub value: T,
     pub at: PacketProvenance,
@@ -124,10 +190,10 @@ pub enum EntityGap {
     Removed,
     /// The slot's latest entity had another generation.
     DifferentGeneration,
-    /// Seek entry only: no generation of the ECS slot was created or removed
-    /// since the entry. The entity may have been live before the entry, may
-    /// be created later, or may never be replicated. The snapshot does not
-    /// say which.
+    /// After a seek entry or a missing part only: no generation of the ECS slot
+    /// was created or removed since then. The entity may have been live before,
+    /// may be created later, or may never be replicated. The recording does not say
+    /// which.
     BeforeEntry,
 }
 
@@ -567,22 +633,23 @@ pub enum Issue {
     MissingOwner,
     PlayerOwnerDisagrees,
     PlayerCurrentNotConfirmed,
-    /// Seek entry only: a reference to a full ID with no episode since the
-    /// entry ([`EntityGap::BeforeEntry`]).
+    /// After a seek entry or a missing part, as the following ones: a reference to
+    /// a full ID with no episode since then ([`EntityGap::BeforeEntry`]).
     EntityBeforeEntry,
-    /// Seek entry only: an ECS construction or replication block was not
+    /// An ECS construction or replication block was not
     /// decoded. Its template and component definitions may predate the entry,
     /// and the wire distinguishes a definition from a reference only by the
-    /// receiver's registry size, which the snapshot does not carry.
+    /// receiver's registry size, which the snapshot does not carry. After a missing
+    /// part, only templates from before it are decoded.
     EcsRegistryBeforeEntry,
-    /// Seek entry only: a motion sample's unit index has no binding observed
+    /// A motion sample's unit index has no binding observed
     /// since the entry (bindings come from UnitStorage, see
     /// [`Issue::EcsRegistryBeforeEntry`]).
     UnitIndexBeforeEntry,
-    /// Seek entry only: a ground delta's base sequence is not in the history
-    /// accumulated since the entry.
+    /// A ground delta's base sequence is not in the history accumulated since the
+    /// entry.
     GroundBaseBeforeEntry,
-    /// Seek entry only: a full ID that a player reference named without an
+    /// A full ID that a player reference named without an
     /// episode since the entry was created. The reference may name an
     /// entity from before the entry whose ID is now reused, so it is not
     /// bound. Its association keeps the gap from its observation
@@ -614,6 +681,7 @@ pub struct Coverage {
 
 /// What a state was reconstructed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateScope {
     /// Chronological traversal from part 0, the reference reconstruction.
     FromStart,
@@ -622,6 +690,11 @@ pub enum StateScope {
     /// bases from before the entry are absent, so this is never the complete
     /// world at its cutoff. See [`crate::reconstruct_from_seek`].
     SinceSeekEntry { anchor_part: u16 },
+    /// Only what `part` and the packets after it supply, because the links between
+    /// the parts leave one out before it ([`crate::Report::part_gaps`]). Entities,
+    /// vehicles, unit bindings and player references from before it can have
+    /// ended, changed or been reused, so none is kept.
+    SinceMissingPart { part: u16 },
 }
 
 /// Counts over a [`WorldState`].

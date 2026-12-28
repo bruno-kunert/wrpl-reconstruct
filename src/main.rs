@@ -302,6 +302,13 @@ fn write_report(
         report.is_clean(),
         done.total_packets,
     )?;
+    for gap in &report.part_gaps {
+        writeln!(
+            out,
+            "missing parts between {} and {} (no identity continues)",
+            gap.from_part, gap.to_part
+        )?;
+    }
     if report.is_partial() {
         writeln!(
             out,
@@ -375,8 +382,15 @@ fn write_report(
 }
 
 fn write_summary(out: &mut impl Write, state: &Summary) -> io::Result<()> {
-    if let StateScope::SinceSeekEntry { anchor_part } = state.scope {
-        write!(out, " scope=since_seek_part:{anchor_part}")?;
+    match state.scope {
+        StateScope::FromStart => {}
+        StateScope::SinceSeekEntry { anchor_part } => {
+            write!(out, " scope=since_seek_part:{anchor_part}")?;
+        }
+        StateScope::SinceMissingPart { part } => {
+            write!(out, " scope=since_part_after_missing:{part}")?;
+        }
+        other => write!(out, " scope={other:?}")?,
     }
     write!(out, " through_ms=")?;
     match state.through_ms {
@@ -1008,7 +1022,7 @@ fn write_gameplay(
         Err(_) => writeln!(out, "gameplay results unreadable")?,
         Ok(Some(results)) => {
             let rows = &results.rows;
-            let joined = results.join(&timeline.players);
+            let joined = results.join(timeline);
             for (row, &player) in rows.iter().zip(&joined).rev() {
                 if let Some(player) = player {
                     row_of[player] = Some(row);

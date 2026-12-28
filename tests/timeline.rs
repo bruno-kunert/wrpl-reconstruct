@@ -968,6 +968,9 @@ fn results_join_only_unique_positive_accounts() {
         name: None,
         team: None,
         stats: BTreeMap::new(),
+        observed: BTreeMap::new(),
+        since: None,
+        occupancy: 0,
         displaced,
     };
     let players = [
@@ -996,13 +999,16 @@ fn results_join_only_unique_positive_accounts() {
     let results = FinalResults {
         part: 0,
         is_final: true,
+        status: None,
         rows,
         omitted_rows: 0,
     };
+    let mut timeline = Timeline::default();
+    timeline.players.extend(players);
     let joined: Vec<_> = results
-        .join(&players)
+        .join(&timeline)
         .into_iter()
-        .map(|p| p.map(|p| &players[p]))
+        .map(|p| p.map(|p| &timeline.players[p]))
         .map(|p| p.map(|p| (p.slot.0, p.account_id, p.displaced)))
         .collect();
     assert_eq!(
@@ -1017,6 +1023,130 @@ fn results_join_only_unique_positive_accounts() {
             None,
         ]
     );
+    // A record that was not kept can be another one of any account.
+    let issues = &mut timeline.issues;
+    issues.insert(TimelineIssue::PlayerRecordOmitted, 1);
+    assert_eq!(results.join(&timeline), [None; 7]);
+}
+
+#[test]
+fn a_record_keeps_nothing_that_can_belong_to_another_account() {
+    let vars = |slot, account, team, score| PlayerVars {
+        account,
+        name: b"x",
+        team,
+        score: Some(score),
+        ..PlayerVars::new(slot)
+    };
+    for format in FORMATS {
+        use PacketType::Mpi;
+        let set = |time, vars: PlayerVars| (Mpi, Some(time), players(&[vars]));
+        let first = vec![
+            set(10, vars(3, Some(1001), Some(1), 100)),
+            set(10, vars(4, Some(1002), Some(1), 200)),
+            set(10, vars(5, Some(1003), Some(2), 300)),
+            next(3),
+        ];
+        let second = vec![
+            // The accounts of all slots are unknown here.
+            set(1000, vars(3, None, Some(2), 7)),
+            set(
+                1000,
+                PlayerVars {
+                    stat: Some([5; 24]),
+                    ..vars(4, None, Some(2), 8)
+                },
+            ),
+            set(1000, vars(5, None, Some(1), 9)),
+            next(7),
+        ];
+        let third = vec![
+            set(2000, vars(3, None, Some(2), 11)),
+            set(2010, vars(3, Some(1004), None, 12)),
+            set(2010, vars(4, Some(1002), None, 13)),
+            set(2020, vars(5, None, None, 14)),
+            end(3000),
+        ];
+        let parts = [(0, first), (3, second), (7, third)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+        let options = Options {
+            max_timeline_events: 1000,
+            ..Options::default()
+        };
+        let report = reconstruct(&recording.unwrap(), options).unwrap();
+        assert_eq!(report.part_gaps.len(), 2);
+        let timeline = report.timeline.unwrap();
+        let known = timeline.players.iter().map(|p| {
+            let score = p.stats.get(&Stat::Score).copied();
+            (p.slot.0, p.account_id, p.team, score, p.displaced)
+        });
+        assert_eq!(
+            known.collect::<Vec<_>>(),
+            [
+                (3, Some(1001), Some(1), Some(100), true),
+                // Its team was recorded before the account.
+                (3, Some(1004), None, Some(12), false),
+                // Recorded again, so the values since then are its own.
+                (4, Some(1002), Some(1), Some(13), false),
+                // Never recorded again.
+                (5, Some(1003), Some(2), Some(300), false),
+            ]
+        );
+        assert!(!timeline.players[2].stats.contains_key(&Stat::Kills));
+    }
+}
+
+#[test]
+fn statistics_of_an_unknown_account_are_compared_only_with_each_other() {
+    let kills = |time, account, kills| {
+        let vars = PlayerVars {
+            account,
+            name: b"x",
+            kills_deaths: Some((kills, 0)),
+            ..PlayerVars::new(3)
+        };
+        (PacketType::Mpi, Some(time), players(&[vars]))
+    };
+    for format in FORMATS {
+        // The last one is first seen after the missing part.
+        for before in [Some(Some(1001)), Some(None), None] {
+            let first = before.map(|account| kills(10, account, 3));
+            let parts = [
+                (0, first.into_iter().chain([next(3)]).collect()),
+                (
+                    3,
+                    vec![kills(1010, None, 9), kills(1020, None, 10), next(7)],
+                ),
+                (
+                    7,
+                    vec![
+                        kills(2010, None, 10),
+                        kills(2020, Some(1002), 12),
+                        end(3000),
+                    ],
+                ),
+            ];
+            let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+            let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+            let options = Options {
+                max_timeline_events: 1000,
+                ..Options::default()
+            };
+            let report = reconstruct(&recording.unwrap(), options).unwrap();
+            let timeline = report.timeline.unwrap();
+            let changes = timeline.events.iter().filter_map(|e| match e.kind {
+                GameplayKind::StatChanged { before, after, .. } => Some((before, after)),
+                _ => None,
+            });
+            assert_eq!(changes.collect::<Vec<_>>(), [(9, 10)]);
+            let known = timeline.players.iter();
+            let known = known.map(|p| (p.account_id, p.stats[&Stat::Kills], p.displaced));
+            let first = before.map(|account| (account, 3, true));
+            let expected: Vec<_> = first.into_iter().chain([(Some(1002), 12, false)]).collect();
+            assert_eq!(known.collect::<Vec<_>>(), expected);
+        }
+    }
 }
 
 #[test]
@@ -1059,6 +1189,7 @@ fn final_results_use_the_last_visited_part_with_results() {
             Some(FinalResults {
                 part: 1,
                 is_final: false,
+                status: None,
                 rows: vec![row(Some(200), 2, 3), row(Some(-1), 1, 0)],
                 omitted_rows: 0,
             })
@@ -2843,7 +2974,8 @@ fn displaced_player_records_share_the_event_budget() {
         let r = run_with(
             &[part(format, 0, SERVER_PLAYER_NO, packets)],
             Options {
-                max_timeline_events: 2,
+                // Each record counts with its statistics. All but the score.
+                max_timeline_events: 2 * Stat::ALL.len() + 1,
                 ..Options::default()
             },
         );
@@ -3035,6 +3167,7 @@ fn results_keys_map_to_their_statistics() {
             Some(FinalResults {
                 part: 0,
                 is_final: true,
+                status: None,
                 rows: vec![expected],
                 omitted_rows: 0,
             })

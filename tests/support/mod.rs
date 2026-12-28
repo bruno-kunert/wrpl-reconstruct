@@ -136,11 +136,15 @@ pub fn create_model(
 }
 
 pub fn update_storage(id: EntityId, fields: Bits) -> Vec<u8> {
+    update(id, 0, &[leb(fields.len), fields.bytes].concat())
+}
+
+/// A replication packet with one changed component.
+pub fn update(id: EntityId, component: u8, value: &[u8]) -> Vec<u8> {
     let mut update = Bits::default();
-    update.put(1, 1); // one change, using the construction's component index 0
-    update.bytes(&[0]);
-    update.bytes(&leb(fields.len));
-    update.bytes(&fields.bytes);
+    update.put(1, 1); // one change
+    update.bytes(&[component]);
+    update.bytes(value);
     update.put(0, 1); // end of changes
     let mut packet = Bits::default();
     packet.bytes(&[ecs::kind::REPLICATION, 0, 0, 0, 0, 0, 0]);
@@ -211,10 +215,20 @@ pub fn aircraft_at(format: u32, index: u16, position: [f32; 3]) -> Vec<u8> {
 
 /// A ground state at (4, 5, 6) for unit index 7.
 pub fn motion() -> Vec<u8> {
+    ground_state([0; 3], &[], &[])
+}
+
+/// Words of a turret slot: yaw and elevation, commanded and current.
+pub type Slot = Option<([i16; 2], [i8; 2])>;
+
+/// A state with a packed heading, attitude and bank.
+pub fn ground_state(hull: [i16; 3], slots: &[Slot], targets: &[Bits]) -> Vec<u8> {
     let mut w = Bits::default();
     w.bytes(&[9]);
     w.put(1, 1); // unit version and motion present
-    w.bytes(&[0; 6]);
+    for angle in hull {
+        w.bytes(&angle.to_le_bytes());
+    }
     w.put(0, 1);
     w.put(1, 1); // packed angles, absolute position
     for p in [4.0_f32, 5.0, 6.0] {
@@ -224,10 +238,43 @@ pub fn motion() -> Vec<u8> {
     w.put(0, 1);
     w.bytes(&[0]); // velocity, angular and optional drive absent
     w.put(0, 5); // X (and its two absent flags), Y, list
-    w.put(0, 2);
-    w.bytes(&[0; 2]);
-    w.put(0, 4); // no slots, sensors, countermeasures or targets
+    w.put(u32::from(!slots.is_empty()), 1);
+    w.put(0, 1);
+    for slot in slots {
+        w.put(0, 1 + 8 + 1 + 2);
+        w.put(u32::from(slot.is_some()), 1);
+        if let Some((commanded, current)) = slot {
+            w.bytes(&commanded.map(i16::to_le_bytes).concat());
+            w.bytes(&current.map(|c| c as u8));
+            w.put(0, 1); // no extra angle
+        }
+    }
+    w.bytes(&[0; 2]); // no sensors or countermeasures
+    w.put(targets.len() as u32, 4);
+    for target in targets {
+        w.append(target);
+    }
     w.bytes
+}
+
+/// A sensor target with a position 10 m above the origin.
+pub fn sensor_target(format: u32, seconds: f32, velocity: [i16; 3], object: Option<u32>) -> Bits {
+    let mut w = Bits::of(&[2, 0]);
+    w.put(0b01, 2); // no origin, compact
+    for p in [0.0_f32, 10.0, 0.0] {
+        w.bytes(&p.to_le_bytes());
+    }
+    w.bytes(&velocity.map(i16::to_le_bytes).concat());
+    w.bytes(&seconds.to_le_bytes());
+    w.put(0, 6);
+    w.put(u32::from(object.is_some()), 1);
+    if let Some(object) = object {
+        w.bytes(&object.to_le_bytes());
+    }
+    if format == FORMAT_18C37 {
+        w.put(0, 1);
+    }
+    w
 }
 
 /// A delta that repeats `raw`. Each 4-bit RLE code 4 emits one zero byte.
@@ -239,13 +286,25 @@ pub fn zero_delta(raw: &[u8]) -> Vec<u8> {
 }
 
 pub fn ground(format: u32, message: u16, seq: u16, dist: u8, data: &[u8]) -> Vec<u8> {
+    ground_slots(format, message, seq, dist, 0, data)
+}
+
+/// A record of unit 7 whose state has this many slots.
+pub fn ground_slots(
+    format: u32,
+    message: u16,
+    seq: u16,
+    dist: u8,
+    slots: u8,
+    data: &[u8],
+) -> Vec<u8> {
     let mut w = Bits::default();
     w.bytes(&[7, 0, 8, 0]);
     w.bytes(&400.0_f32.to_le_bytes());
     w.bytes(&[0, 0]);
     w.put(1, 1);
     w.put(0, 6);
-    w.bytes(&[0]); // unit present, flags clear, no slots
+    w.bytes(&[slots]); // unit present, flags clear
     w.put(1, 1);
     w.put(u32::from(dist == 0), 1);
     w.put(u32::from(dist), 5);
@@ -402,6 +461,19 @@ pub fn kill_from(player: i32, victim: u16, offender: u16, vehicle: &[u8]) -> Vec
     )
 }
 
+/// `0xF058` with the name of the weapon.
+pub fn kill_with(player: i32, victim: u16, offender: u16, weapon: &[u8]) -> Vec<u8> {
+    mpi(
+        id::KILL,
+        &table(&[
+            (1, i32f(player)),
+            (3, u16f(victim)),
+            (4, u16f(offender)),
+            (10, Bits::of(&string(weapon))),
+        ]),
+    )
+}
+
 /// `0xF157` with the offender's vehicle name.
 pub fn damage_from(player: i32, victim: u16, offender: u16, vehicle: &[u8]) -> Vec<u8> {
     mpi(
@@ -478,14 +550,31 @@ pub fn hit(
     uid: u32,
     parts: &[Hp],
 ) -> Vec<u8> {
+    hit_with(victim, offender, spawner, time, (uid, 0), parts)
+}
+
+/// A hit at (4, 5, 6) by weapon 3 of the list, with the number and the
+/// ammunition of the projectile.
+pub fn hit_with(
+    victim: EntityId,
+    offender: u16,
+    spawner: u16,
+    time: f32,
+    (uid, props): (u32, u8),
+    parts: &[Hp],
+) -> Vec<u8> {
     let mut s = Bits::default();
     s.bytes(&1u16.to_le_bytes()); // version
     s.bytes(&time.to_le_bytes());
-    s.bytes(&[0]); // props id
+    s.bytes(&[props]);
     s.bytes(&uid.to_le_bytes());
-    // weapon, bullet set, ammo, 4 vectors, speed, travel, piercing, seed,
-    // stability
-    s.bytes(&[0; 96]);
+    s.bytes(&3u32.to_le_bytes()); // weapon
+    s.bytes(&[0; 8]); // bullet set, ammo
+    for p in [4.0_f32, 5.0, 6.0] {
+        s.bytes(&p.to_le_bytes());
+    }
+    // 3 vectors, speed, travel, piercing, seed, stability
+    s.bytes(&[0; 72]);
     s.bytes(&[0]); // no turrets
     s.bytes(&leb(parts.len() as u32));
     for &p in parts {
@@ -511,6 +600,45 @@ pub fn hit(
         &unit_object(0, victim),
         id::HIT_CONTEXT,
         &table(&[(1, u16f(offender)), (2, stream), (3, u16f(spawner))]),
+    )
+}
+
+/// The hit camera of a projectile, with the turret slot that it left. All lists
+/// are empty.
+/// `props` is a bucketed handle: 8 for ammunition 9.
+pub fn hit_camera(
+    victim: EntityId,
+    offender: u16,
+    (projectile, props): (EntityId, u32),
+    turret: i32,
+) -> Vec<u8> {
+    let mut s = Bits::default();
+    s.bytes(&[0; 8]); // eight lists
+    s.bytes(&[0]);
+    s.bytes(&leb((turret + 1) as u32));
+    s.bytes(&[0]);
+    s.put(0, 1);
+    s.bytes(&[0]);
+    s.put(0, 1);
+    s.bytes(&[0; 24 + 2]); // positions, crew
+    s.put(0, 2); // no aggregate and ship health
+    s.bytes(&[0; 24]);
+    s.put(0, 2);
+    s.bytes(&[0; 12]);
+    for _ in 0..2 {
+        s.put(0b01, 2); // a quantised zero
+        s.bytes(&[0]);
+    }
+    s.bytes(&[0; 1 + 8]); // crew bits, orientations
+    s.put(1, 1);
+    s.bytes(&props.to_le_bytes());
+    let mut stream = Bits::of(&leb(s.len));
+    stream.bytes(&s.bytes);
+    let uid = Bits::of(&projectile.0.to_le_bytes());
+    mpi_to(
+        &unit_object(1, victim),
+        id::HIT_CAMERA,
+        &table(&[(1, u16f(offender)), (2, uid), (3, stream)]),
     )
 }
 
@@ -547,25 +675,31 @@ pub fn compact(
     mpi_to(&unit_object(category, entity), id::COMPACT_HEALTH, &body)
 }
 
-/// Type-8 class table: 40 received classes (6-bit ids), the two damage-part
-/// classes sorted last.
+/// The classes with messages in the tests. All sort after the placeholders of
+/// [`class_sync`].
+const CLASSES: [u32; 6] = [
+    ecs::message_class::MSG_5EF9D823,
+    ecs::message_class::DAMAGE_PART_KILLED,
+    ecs::message_class::DAMAGE_PART_RESTORED,
+    ecs::message_class::SPAWN_BULLET,
+    ecs::message_class::UNIT_LAUNCH_SHELL,
+    ecs::message_class::REPAIR_SYSTEM_NET_SYNC,
+];
+
+/// Type-8 class table: 41 received classes (6-bit IDs).
 pub fn class_sync() -> Vec<u8> {
-    let hashes: Vec<u32> = (1..=38)
-        .chain([
-            ecs::message_class::DAMAGE_PART_KILLED,
-            ecs::message_class::DAMAGE_PART_RESTORED,
-        ])
-        .collect();
+    let hashes: Vec<u32> = (1..=35).chain(CLASSES).collect();
     let mut t8 = (hashes.len() as u16).to_le_bytes().to_vec();
     t8.extend(hashes.iter().flat_map(|h| h.to_le_bytes()));
     t8.extend(0u16.to_le_bytes());
     t8
 }
 
-pub const PART_KILLED_ID: u32 = 38;
-pub const PART_RESTORED_ID: u32 = 39;
-
-pub fn ecs_message(entity: EntityId, message_id: u32, body: &[u8]) -> Vec<u8> {
+/// A message of a class of [`class_sync`]. Its ID is the place of the class in
+/// the sorted table.
+pub fn ecs_message(entity: EntityId, class: u32, body: &[u8]) -> Vec<u8> {
+    let lower = CLASSES.iter().filter(|&&c| c < class).count();
+    let message_id = 35 + lower as u32;
     let mut w = Bits::default();
     w.bytes(&[ecs::kind::ENTITY_MSG]);
     w.bytes(&wire_entity(entity));
@@ -578,7 +712,7 @@ pub fn ecs_message(entity: EntityId, message_id: u32, body: &[u8]) -> Vec<u8> {
 
 pub fn part_killed(entity: EntityId, part: i16, global: i16, word: u16) -> Vec<u8> {
     let body = [part.to_le_bytes(), global.to_le_bytes(), word.to_le_bytes()].concat();
-    ecs_message(entity, PART_KILLED_ID, &body)
+    ecs_message(entity, ecs::message_class::DAMAGE_PART_KILLED, &body)
 }
 
 pub fn part_restored(entity: EntityId, part: i16, global: i16, hp: f32) -> Vec<u8> {
@@ -588,7 +722,7 @@ pub fn part_restored(entity: EntityId, part: i16, global: i16, hp: f32) -> Vec<u
         &hp.to_le_bytes(),
     ]
     .concat();
-    ecs_message(entity, PART_RESTORED_ID, &body)
+    ecs_message(entity, ecs::message_class::DAMAGE_PART_RESTORED, &body)
 }
 
 /// Byte width of each `PlayerStat` (var 39) member, in wire order.
@@ -689,9 +823,18 @@ pub fn intern(names: &mut Vec<Vec<u8>>, name: &[u8]) -> u32 {
 /// Plain binary BLK with one `player` block per row: a `userId` string
 /// (stored in the name map) and named int params.
 pub fn results_blk(rows: &[(&str, &[(&str, i32)])]) -> Vec<u8> {
+    results_with_status(None, rows)
+}
+
+/// The same with a `status` string at the root.
+pub fn results_with_status(status: Option<&str>, rows: &[(&str, &[(&str, i32)])]) -> Vec<u8> {
     let mut names = vec![b"player".to_vec(), b"userId".to_vec()];
     // (name id, type, value) per param, in block order.
     let mut params = Vec::new();
+    if let Some(status) = status {
+        let string = 0x8000_0000 | intern(&mut names, status.as_bytes());
+        params.push((intern(&mut names, b"status"), 1, string));
+    }
     for &(user_id, ints) in rows {
         let string = 0x8000_0000 | intern(&mut names, user_id.as_bytes());
         params.push((1, 1, string));
@@ -714,8 +857,8 @@ pub fn results_blk(rows: &[(&str, &[(&str, i32)])]) -> Vec<u8> {
         out.extend((name | kind << 24).to_le_bytes());
         out.extend(value.to_le_bytes());
     }
-    // Root: unnamed, no params, the rows as children.
-    out.extend([0, 0]);
+    // Root: unnamed, the rows as children.
+    out.extend([0, u8::from(status.is_some())]);
     out.extend(leb(rows.len() as u32));
     out.extend(leb(1));
     for (_, ints) in rows {
@@ -731,4 +874,287 @@ pub fn with_results(mut part: Vec<u8>, blk: &[u8]) -> Vec<u8> {
     part[684..688].copy_from_slice(&offset.to_le_bytes());
     part.extend(blk);
     part
+}
+
+/// A bullet of unit 7 at (1, 2, 3), flying along `+x`.
+pub fn spawn_bullet(format: u32, unit: i32, indirect: bool) -> Vec<u8> {
+    let mut w = Bits::default();
+    w.put(u32::from(indirect), 3);
+    w.bytes(&[0; 7]);
+    if format == FORMAT_18C37 {
+        w.bytes(&[0]);
+    }
+    w.bytes(&[0; 2]);
+    w.bytes(&leb((unit << 1 ^ unit >> 31) as u32));
+    for v in [1.0_f32, 2.0, 3.0, 900.0, 0.0, 0.0, 0.0] {
+        w.bytes(&v.to_le_bytes());
+    }
+    w.bytes(&leb(5)); // props
+    w.bytes(&[0]);
+    w.bytes(&(-1.0_f32).to_le_bytes());
+    ecs_message(
+        EntityId(1 << 10),
+        ecs::message_class::SPAWN_BULLET,
+        &w.bytes,
+    )
+}
+
+pub fn launch_shell(unit: EntityId, trigger: u16, index: u16, seconds: f32) -> Vec<u8> {
+    let mut body = vec![0; 8];
+    body.extend((u32::from(trigger) << 16 | u32::from(index)).to_le_bytes());
+    body.extend([1.0_f32, seconds].map(f32::to_le_bytes).concat());
+    ecs_message(unit, ecs::message_class::UNIT_LAUNCH_SHELL, &body)
+}
+
+/// The camera looks along world `+z`.
+pub fn view(unit: EntityId, aim: [f32; 3]) -> Vec<u8> {
+    let floats = |v: &[f32]| Bits::of(&v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>());
+    let body = table(&[
+        (1, floats(&[0.0, 0.0, 0.0, 1.0])),
+        (2, floats(&[0.0, 2.0, 0.0])),
+        (3, floats(&aim)),
+        (4, u16f(42)),
+        (5, floats(&[1.5])),
+    ]);
+    mpi_to(&unit_object(1, unit), id::F0CC, &body)
+}
+
+/// A message of byte fields, numbered from 1.
+pub fn byte_fields(unit: EntityId, message: u16, values: &[u8]) -> Vec<u8> {
+    let input: Vec<_> = (1..).zip(values.iter().map(|&v| Bits::of(&[v]))).collect();
+    mpi_to(&unit_object(1, unit), message, &table(&input))
+}
+
+/// Creation of a rocket entity with template 1 (a unit's creation defines
+/// template 0). At rest at `position`, facing `+x`. The state is from 1.5 s.
+pub fn create_rocket(
+    id: EntityId,
+    define: bool,
+    owner: EntityId,
+    trigger: u16,
+    guided: bool,
+    position: [f32; 3],
+) -> Vec<u8> {
+    create_projectile(id, define, &rocket(owner, trigger, guided, position, 1.5))
+}
+
+pub fn create_projectile(id: EntityId, define: bool, descriptor: &[u8]) -> Vec<u8> {
+    let mut block = vec![1]; // template id
+    if define {
+        block.extend([1, b'p', 1, 0, 1]); // name, component count, component index
+        block.extend(ecs::fnv1a(b"rocket_component").to_le_bytes());
+        block.extend(ecs::type_hash::ROCKET.to_le_bytes());
+    }
+    block.extend([0, 1, 0]); // no strings, one component, first index delta
+    block.extend(descriptor);
+    let mut data = vec![ecs::kind::CREATION, 0];
+    data.extend(wire_entity(id));
+    data.extend(leb(block.len() as u32));
+    data.extend(block);
+    data
+}
+
+/// The descriptor of a rocket with ammunition 9.
+pub fn rocket(
+    owner: EntityId,
+    trigger: u16,
+    guided: bool,
+    position: [f32; 3],
+    seconds: f32,
+) -> Vec<u8> {
+    let mut block = Vec::new();
+    let floats = |block: &mut Vec<u8>, values: &[f32]| {
+        block.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    };
+    block.push(9); // props
+    block.extend(wire_entity(owner));
+    block.extend(wire_entity(EntityId(0)));
+    block.extend([0; 5]); // owner version, seed
+    block.extend((u32::from(trigger) << 16).to_le_bytes());
+    floats(&mut block, &position);
+    floats(&mut block, &[0.0, 0.0, 0.0, 1.0]); // orientation
+    floats(&mut block, &[0.0; 6]); // velocity, angular velocity
+    block.extend([0, 1]); // unknown byte, kind
+    floats(&mut block, &[seconds, 0.0]); // time, release disturbance
+    floats(&mut block, &[0.0; 6]); // launcher velocity, axis
+    block.push(0); // bullet
+    floats(&mut block, &[1.0]); // cooldown scale
+    block.extend([0; 4]); // two empty streams
+    if guided {
+        // Written, no flag, tag 6 (saclos) and its byte.
+        let mut s = Bits::default();
+        s.put(0b10, 2);
+        s.bytes(&[6, 0]);
+        block.extend((s.len as u16).to_le_bytes());
+        s.align();
+        block.extend(s.bytes);
+    } else {
+        block.extend([0; 2]);
+    }
+    block.extend([0; 16]);
+    block
+}
+
+/// One `0xF11A` rocket record: tick, exact position, velocity code of the x
+/// axis, heading, and the position of a laser guidance's target.
+pub struct Shot {
+    pub entity: EntityId,
+    pub tick: i32,
+    pub position: [f32; 3],
+    pub velocity: i16,
+    pub heading: f32,
+    pub target: Option<[f32; 3]>,
+}
+
+pub fn projectile_sync(shots: &[Shot]) -> Vec<u8> {
+    let mut w = Bits::default();
+    w.bytes(&[shots.len() as u8]);
+    for shot in shots {
+        w.put(0, 2); // guided, with a movement state
+        w.bytes(&shot.entity.0.to_le_bytes());
+        w.put(1, 1); // exact position
+        for p in shot.position {
+            w.bytes(&p.to_le_bytes());
+        }
+        w.bytes(&leb((shot.tick << 1 ^ shot.tick >> 31) as u32));
+        for angle in [0.0, shot.heading, 0.0] {
+            w.bytes(&angle.to_le_bytes()); // bank, heading, attitude
+        }
+        for v in [shot.velocity, 0, 0, 0, 0, 0] {
+            w.bytes(&v.to_le_bytes());
+        }
+        w.put(0, 1); // no spin phase
+        w.bytes(&[0]); // no motor clocks
+        let mut g = Bits::default();
+        g.bytes(&[2]); // laser
+        g.put(0, 1);
+        match shot.target {
+            Some(target) => {
+                g.put(0b11, 2);
+                for v in target.into_iter().chain([1.0, 2.0, 3.0, 0.0, 0.0, 0.0]) {
+                    g.bytes(&v.to_le_bytes());
+                }
+                g.put(0, 1);
+            }
+            None => g.put(0, 1),
+        }
+        g.put(1, 1); // compact seeker
+        g.bytes(&[0; 18]);
+        w.bytes(&0.5_f32.to_le_bytes());
+        w.put(0, 1);
+        w.bytes(&(g.len as u16).to_le_bytes());
+        w.append(&g);
+    }
+    w.bytes(&[0, 0]); // no bombs, no torpedoes
+    let body = [leb(w.len), w.bytes].concat();
+    mpi(id::PROJECTILE_SYNC, &body)
+}
+
+/// The explosion message `0x5EF9D823`.
+pub fn explosion(sink: EntityId, projectile: EntityId, position: [f32; 3]) -> Vec<u8> {
+    let mut w = Bits::default();
+    w.put(1, 1);
+    w.bytes(&[0; 8]);
+    w.bytes(&wire_entity(projectile));
+    for p in position.into_iter().chain([0.0; 2]) {
+        w.bytes(&p.to_le_bytes());
+    }
+    w.bytes(&[0; 3]); // three empty lists
+    ecs_message(sink, ecs::message_class::MSG_5EF9D823, &w.bytes)
+}
+
+/// One mission replica: its class and its field containers.
+pub fn replica(class: u8, containers: &[Bits]) -> Vec<u8> {
+    let mut out = vec![class];
+    for container in containers {
+        // The builder's sizes are not padded; a record is.
+        out.extend(&container.bytes);
+    }
+    out
+}
+
+/// An uncompressed `0xD039` list.
+pub fn replicas(records: &[Vec<u8>]) -> Vec<u8> {
+    let count = records.len() as u16;
+    let head = [&[0][..], &count.to_le_bytes()].concat();
+    mpi(id::REPLICAS, &[head, records.concat()].concat())
+}
+
+/// `CaptureZone` or `BombingZone` with its owner, area and flags, and for the
+/// first its progress and capturing team.
+pub fn zone(index: u8, owner: u8, area: u16, flags: u16, capture: Option<(i8, u8)>) -> Vec<u8> {
+    let base = fields(&[
+        (1, &[index], 8),
+        (2, &[owner], 8),
+        (3, &leb(area.into()), 8 * leb(area.into()).len() as u32),
+        (4, &flags.to_le_bytes(), 16),
+    ]);
+    match capture {
+        Some((progress, team)) => {
+            let own = fields(&[(2, &[progress as u8], 8), (3, &[team], 8)]);
+            replica(2, &[base, own])
+        }
+        None => replica(1, &[base, fields(&[(1, &[0xFF], 8)])]),
+    }
+}
+
+/// `MissionArea` with a scaled identity matrix.
+pub fn area(index: u16, shape: u8, size: f32, center: [f32; 3], corners: &[[f32; 3]]) -> Vec<u8> {
+    let mut matrix = [0.0; 12];
+    (matrix[0], matrix[4], matrix[8]) = (size, size, size);
+    matrix[9..].copy_from_slice(&center);
+    let matrix = matrix.map(f32::to_le_bytes).concat();
+    let index = leb(index.into());
+    let points = corners.concat().into_iter().flat_map(f32::to_le_bytes);
+    let points: Vec<u8> = leb(corners.len() as u32)
+        .into_iter()
+        .chain(points)
+        .collect();
+    let mut all: Vec<(u16, &[u8], u32)> = vec![
+        (2, &index, 8 * index.len() as u32),
+        (3, std::slice::from_ref(&shape), 8),
+        (5, &matrix, 384),
+    ];
+    if !corners.is_empty() {
+        all.push((8, &points, 8 * points.len() as u32));
+    }
+    replica(10, &[fields(&all)])
+}
+
+/// `MissionObjective`. The class number differs between the formats.
+pub fn task(format: u32, index: u8, status: u8, name: &[u8]) -> Vec<u8> {
+    let name = string(name);
+    let all = fields(&[
+        (1, &[index], 8),
+        (3, &[status], 8),
+        (4, &name, 8 * name.len() as u32),
+        (5, &600u16.to_le_bytes(), 16),
+    ]);
+    replica(if format == FORMAT_18C37 { 13 } else { 12 }, &[all])
+}
+
+/// `Airfield` with a runway.
+pub fn runway(index: u16, owner: u8, name: &[u8], ends: [[f32; 3]; 2]) -> Vec<u8> {
+    let index = leb(index.into());
+    let name = string(name);
+    let ends = ends.map(|end| end.map(f32::to_le_bytes).concat());
+    let all = fields(&[
+        (1, &[1], 8),
+        (2, &index, 8 * index.len() as u32),
+        (12, &ends[0], 96),
+        (13, &ends[1], 96),
+        (14, &name, 8 * name.len() as u32),
+        (16, &[owner], 8),
+    ]);
+    replica(0, &[all])
+}
+
+/// Reflected variables of one mission object, whole bytes each.
+pub fn mission_vars(category: u16, index: u16, vars: &[(u16, &[u8])]) -> Vec<u8> {
+    let object = (category << 11 | index).to_le_bytes().to_vec();
+    let vars: Vec<_> = vars
+        .iter()
+        .map(|&(id, v)| (id, v, 8 * v.len() as u32))
+        .collect();
+    reflect(&[(object, fields(&vars))])
 }

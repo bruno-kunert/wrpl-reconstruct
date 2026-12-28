@@ -6,16 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use wrpl::damage_model::{CompactPart, PartHp};
-use wrpl::ecs::{EntityId, UnitStorage};
+use wrpl::ecs::{self, EntityId, UnitStorage};
 use wrpl::mpi::TaggedUnitRef;
 use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{Error, Result};
 
+use crate::PartGap;
+use crate::mission::{self, Mission};
+use crate::projectiles::{self, Projectile, ProjectileClass, ProjectileCreation, Projectiles};
 use crate::state::*;
 use crate::timeline::{
     DAMAGE_BASELINE_PARTS, DamageBaseline, DamageChange, EntityTarget, GameplayKind, PartChange,
     TargetGap, Timeline, TimelineIssue, TimelineState, UnitTarget,
 };
+use crate::weapons::{self, TrackGap, TrackedObject, Weapons};
 
 #[derive(Debug)]
 struct Entity {
@@ -50,12 +54,21 @@ pub(crate) struct World {
     track_points: usize,
     last_untimed_state_packet: Option<u64>,
     retention: Retention,
-    /// The seek snapshot the traversal entered at, if any.
-    seek: Option<u16>,
+    /// Where the state above begins.
+    scope: StateScope,
     unattached: BTreeMap<EntityId, UnattachedStatus>,
     /// Present only while a gameplay timeline is requested. Never feeds back
     /// into the state, events or coverage above.
     timeline: Option<Box<TimelineState>>,
+    /// Present only while weapon observations are requested. Like the
+    /// timeline, it never feeds back.
+    pub(crate) weapons: Option<weapons::State>,
+    /// Present only while projectiles are requested. Like the timeline, it
+    /// never feeds back.
+    pub(crate) projectiles: Option<projectiles::State>,
+    /// Present only while the mission is requested. Like the timeline, it never
+    /// feeds back.
+    pub(crate) mission: Option<mission::State>,
 }
 
 /// Retained output of a finished pass.
@@ -65,6 +78,9 @@ pub(crate) struct Output {
     pub(crate) tracks: Vec<Track>,
     pub(crate) coverage: Coverage,
     pub(crate) timeline: Option<Timeline>,
+    pub(crate) weapons: Option<Weapons>,
+    pub(crate) projectiles: Option<Projectiles>,
+    pub(crate) mission: Option<Mission>,
 }
 
 /// Bounds and selections for retained reconstruction output.
@@ -92,9 +108,12 @@ impl World {
             track_points: 0,
             last_untimed_state_packet: None,
             retention,
-            seek: None,
+            scope: StateScope::FromStart,
             unattached: BTreeMap::new(),
             timeline: None,
+            weapons: None,
+            projectiles: None,
+            mission: None,
         }
     }
 
@@ -130,7 +149,7 @@ impl World {
                     .map(|e| e.episode)
                     .ok_or(TargetGap::Unbound),
                 Err(Issue::UnitIndexAmbiguous) => Err(TargetGap::Ambiguous),
-                Err(_) if self.seek.is_some() => Err(TargetGap::BeforeEntry),
+                Err(_) if self.is_partial() => Err(TargetGap::BeforeEntry),
                 Err(_) => Err(TargetGap::Unbound),
             },
         };
@@ -257,14 +276,34 @@ impl World {
     /// to IDs without an episode since the entry are not treated as unseen
     /// in the recording, and are never bound to a later creation.
     pub(crate) fn enter_seek(&mut self, anchor_part: u16) {
-        self.seek = Some(anchor_part);
+        self.scope = StateScope::SinceSeekEntry { anchor_part };
     }
 
-    fn scope(&self) -> StateScope {
-        match self.seek {
-            None => StateScope::FromStart,
-            Some(anchor_part) => StateScope::SinceSeekEntry { anchor_part },
+    /// Ends every identity at a missing part, whose removals, creations and
+    /// references are unknown. What follows is known as after a seek entry.
+    /// `packet` is the first ordinal after the gap.
+    pub(crate) fn enter_after_gap(&mut self, part: u16, packet: u64) {
+        self.scope = StateScope::SinceMissingPart { part };
+        self.entities.clear();
+        self.slots.clear();
+        self.indices.clear();
+        self.players.clear();
+        self.pending.clear();
+        self.unattached.clear();
+        if let Some(t) = &mut self.timeline {
+            t.lose();
         }
+        if let Some(p) = &mut self.projectiles {
+            p.lose(packet);
+        }
+        if let Some(m) = &mut self.mission {
+            m.lose();
+        }
+    }
+
+    /// Whether entities can be live that this state does not know.
+    fn is_partial(&self) -> bool {
+        self.scope != StateScope::FromStart
     }
 
     /// Entity, player and unattached states that [`Self::snapshot`] clones.
@@ -327,7 +366,7 @@ impl World {
     }
 
     fn gap(&self, id: EntityId) -> EntityGap {
-        entity_gap(&self.slots, self.seek.is_some(), id)
+        entity_gap(&self.slots, self.is_partial(), id)
     }
 
     fn association(&self, slot: PlayerSlot, player: &Player) -> Association {
@@ -382,7 +421,7 @@ impl World {
 
     pub(crate) fn summary(&self, through_ms: Option<u32>) -> Summary {
         let mut s = Summary {
-            scope: self.scope(),
+            scope: self.scope,
             through_ms,
             live_entities: self.entities.len(),
             live_vehicles: 0,
@@ -430,8 +469,10 @@ impl World {
         s
     }
 
-    pub(crate) fn finish(self) -> Output {
+    pub(crate) fn finish(self, gaps: &[PartGap]) -> Output {
         Output {
+            projectiles: self.projectiles.map(projectiles::State::finish),
+            mission: self.mission.map(|m| m.finish(gaps)),
             events: self.events,
             vehicles: self.vehicles.into_values().collect(),
             tracks: self
@@ -441,6 +482,7 @@ impl World {
                 .collect(),
             coverage: self.coverage,
             timeline: self.timeline.map(|t| t.finish()),
+            weapons: self.weapons.map(|w| w.finish(gaps)),
         }
     }
 
@@ -566,7 +608,7 @@ impl World {
         self.note(Metric::EntityCreated);
         self.event(EventKind::EntityCreated(episode), at, Provenance::Observed);
         while let Some(slot) = self.take_pending(id) {
-            if self.seek.is_some() {
+            if self.is_partial() {
                 // The prefix that would tell a first creation from a reuse
                 // of an ID removed before the entry is not available.
                 self.issue(Issue::ReferenceIdentityBeforeEntry, at);
@@ -613,8 +655,11 @@ impl World {
 
     pub(crate) fn destroy(&mut self, id: EntityId, at: PacketProvenance) -> Result<()> {
         self.unattached.remove(&id);
+        if let Some(p) = &mut self.projectiles {
+            p.remove(id, at);
+        }
         let Some(entity) = self.entities.remove(&id) else {
-            if self.seek.is_some() && !ever_created(&self.slots, id) {
+            if self.is_partial() && !ever_created(&self.slots, id) {
                 // The removal is evidence that the ID existed before the
                 // entry. Later references to it are to a removed entity, and
                 // a pending player ref to it is identified as naming it, so a
@@ -652,6 +697,9 @@ impl World {
             self.note(metric);
             (state, unit.owner_slot.map(|o| o.value))
         });
+        if let Some(w) = &mut self.weapons {
+            w.remove(entity.episode, at);
+        }
         if entity.created.part_number != at.part_number {
             self.note(Metric::EntityRemovedAcrossParts);
         }
@@ -678,6 +726,47 @@ impl World {
     pub(crate) fn ecs_reference(&mut self, id: EntityId, at: PacketProvenance) {
         if let Err(gap) = self.resolve_entity(id) {
             self.issue(entity_issue(gap), at);
+        }
+    }
+
+    /// Records the projectile that a creation describes.
+    pub(crate) fn projectile(
+        &mut self,
+        id: EntityId,
+        class: ProjectileClass,
+        descriptor: &ecs::Projectile<'_>,
+        at: PacketProvenance,
+    ) {
+        let Ok(episode) = self.resolve_entity(id) else {
+            return;
+        };
+        let launcher = descriptor.owner;
+        let guidance = descriptor.guidance();
+        let projectile = Projectile {
+            episode,
+            class,
+            weapon: descriptor.weapon,
+            props: descriptor.props,
+            guidance: guidance.map(|g| projectiles::guidance_kind(&g.guidance)),
+            launcher,
+            launcher_episode: self.resolve_entity(launcher),
+            launcher_slot: self.owner_claim(launcher),
+            created: ProjectileCreation {
+                at,
+                seconds: descriptor.time,
+                position: descriptor.position,
+                orientation: descriptor.orientation,
+                velocity: descriptor.velocity,
+            },
+            samples: Vec::new(),
+            explosions: Vec::new(),
+            camera_turrets: Vec::new(),
+            removed: None,
+            omitted: 0,
+            exploded: false,
+        };
+        if let Some(p) = &mut self.projectiles {
+            p.create(projectile);
         }
     }
 
@@ -928,27 +1017,63 @@ impl World {
         }
     }
 
+    /// The live entity bound to a unit index.
+    fn bound_entity(&self, raw: u16) -> Result<(UnitIndex, EntityId), Issue> {
+        let index = UnitIndex::new(raw).ok_or(Issue::InvalidUnitIndex)?;
+        match self.index_entity(index) {
+            // Bindings from before a seek entry or a missing part are unknown.
+            Err(Issue::UnitIndexUnbound) if self.is_partial() => Err(Issue::UnitIndexBeforeEntry),
+            other => Ok((index, other?)),
+        }
+    }
+
     /// The live vehicle bound to a unit index.
     fn indexed_vehicle(&mut self, raw: u16) -> Result<(UnitIndex, Episode, &mut Vehicle), Issue> {
-        let index = UnitIndex::new(raw).ok_or(Issue::InvalidUnitIndex)?;
-        let id = match self.index_entity(index) {
-            // A seek entry decodes no UnitStorage, so it has no bindings.
-            Err(Issue::UnitIndexUnbound) if self.seek.is_some() => {
-                return Err(Issue::UnitIndexBeforeEntry);
-            }
-            other => other?,
-        };
+        let (index, id) = self.bound_entity(raw)?;
         let (episode, vehicle) = self.vehicle_mut(id)?;
         Ok((index, episode, vehicle))
     }
 
+    /// The live episode bound to a unit index.
+    pub(crate) fn unit_episode(&self, raw: u16) -> Result<Episode, Issue> {
+        let (_, id) = self.bound_entity(raw)?;
+        self.entity_episode(id)
+    }
+
+    /// The live vehicle of a full ECS ID.
+    pub(crate) fn entity_episode(&self, id: EntityId) -> Result<Episode, Issue> {
+        let episode = self.resolve_entity(id).map_err(entity_issue)?;
+        let vehicle = self.entities.get(&id).is_some_and(|e| e.vehicle.is_some());
+        vehicle.then_some(episode).ok_or(Issue::MissingUnitStorage)
+    }
+
+    /// The object of a sensor track: a unit index below `0xFFFF` in the high
+    /// half, otherwise an ECS ID. `seconds` is the time of the measurement.
+    pub(crate) fn tracked_object(&self, word: u32, seconds: f32) -> TrackedObject {
+        if word >> 16 != 0xffff {
+            let id = EntityId(word);
+            let episode = self.resolve_entity(id);
+            return TrackedObject::Entity { id, episode };
+        }
+        let index = word as u16;
+        let target = self.unit_target(TaggedUnitRef::from_raw(index));
+        let episode = target.resolved.map_err(TrackGap::Unresolved);
+        let earlier = |e: &Episode| {
+            let created = self.entities.get(&e.entity).map(|e| e.created);
+            created
+                .and_then(replay_time)
+                .is_none_or(|ms| f64::from(ms) <= f64::from(seconds) * 1000.0)
+        };
+        TrackedObject::Unit {
+            index,
+            episode: episode.and_then(|e| earlier(&e).then_some(e).ok_or(TrackGap::CreatedLater)),
+        }
+    }
+
     fn vehicle_mut(&mut self, id: EntityId) -> Result<(Episode, &mut Vehicle), Issue> {
+        let partial = self.is_partial();
         let Some(entity) = self.entities.get_mut(&id) else {
-            return Err(entity_issue(entity_gap(
-                &self.slots,
-                self.seek.is_some(),
-                id,
-            )));
+            return Err(entity_issue(entity_gap(&self.slots, partial, id)));
         };
         let unit = entity.vehicle.as_mut().ok_or(Issue::MissingUnitStorage)?;
         Ok((entity.episode, unit))
@@ -994,7 +1119,7 @@ impl World {
                 }
             }
             Err(issue) => {
-                if self.seek.is_some()
+                if self.is_partial()
                     && matches!(issue, Issue::EntityBeforeEntry | Issue::MissingUnitStorage)
                 {
                     if !self.unattached.contains_key(&id) {
@@ -1118,9 +1243,9 @@ fn ever_created(slots: &BTreeMap<u32, SlotHistory>, id: EntityId) -> bool {
         .is_some_and(|s| s.created[generation_word(id)] & generation_bit(id) != 0)
 }
 
-fn entity_gap(slots: &BTreeMap<u32, SlotHistory>, seek: bool, id: EntityId) -> EntityGap {
+fn entity_gap(slots: &BTreeMap<u32, SlotHistory>, partial: bool, id: EntityId) -> EntityGap {
     match slots.get(&id.index()) {
-        None if seek => EntityGap::BeforeEntry,
+        None if partial => EntityGap::BeforeEntry,
         None => EntityGap::NotObserved,
         Some(s) if s.last == id => EntityGap::Removed,
         Some(_) => EntityGap::DifferentGeneration,

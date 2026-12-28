@@ -1,6 +1,6 @@
 # Reconstruction semantics
 
-This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.0/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
+This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.1/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
 
 ## Principles
 
@@ -64,7 +64,7 @@ Packed ground positions lack the height datum of the level. `PositionFrame::Datu
 
 ## Gameplay timeline
 
-Entries are recorded messages, lifecycle and reference changes, or differences between two snapshots. They are in packet order and never linked to each other. A kill, a death and a counter change stay separate entries.
+Entries are recorded messages, lifecycle and reference changes, or differences between two snapshots. They are in packet order and not linked to each other here. A kill, a death and a counter change stay separate entries. [Weapons and projectiles](combat.md) and [player histories](player-history.md) describe the links that records support.
 
 `GameplayEvent::repeat_of` marks an identical message at the same packet clock. Repeats are kept.
 
@@ -104,15 +104,16 @@ Use the final statistics for scores and player deaths. No count gives a complete
 
 ## Statistics and results
 
-`PlayerRecord` holds the latest recorded counters of one account at one slot. `Report::final_results` reads the results section of the last visited part that has one. Results of earlier parts are neither read nor checked. `FinalResults::join` finds the record of each row, only by a unique positive account ID.
+`PlayerRecord` holds the latest recorded counters of one account at one slot, with the first and latest packet of each. [`Player::statistic`](player-history.md) gives the values over time. `Report::final_results` reads the results section of the last visited part that has one. Results of earlier parts are neither read nor checked. `FinalResults::join` finds the record of each row, only by a unique positive account ID. If a replaced record was not kept (`TimelineIssue::PlayerRecordOmitted`), no account is known to be unique and no row is joined.
 
-`FinalResults::is_final` is false when the results come from an earlier part or the recording is incomplete. They are then an earlier snapshot.
+`FinalResults::is_final` is false when the results come from an earlier part or the recording is incomplete. They are then an earlier snapshot. `FinalResults::status` is the result of the recorder's team in client recordings. In server recordings it says nothing about the teams. See [the result of a match](mission.md#result).
 
 ## Incomplete recordings
 
 | Case | Behavior |
 |---|---|
-| A part is missing | The pass stops before the gap. `Report::reached_end` is false. `Report::completion` names the missing part in its outcome and lists later parts as unvisited. |
+| The part that the last link names is missing | The pass stops before the gap. `Report::reached_end` is false. `Report::completion` names the missing part in its outcome and lists later parts as unvisited. |
+| A link leaves out parts | The pass goes on, but [nothing from before the gap is live after it](#missing-parts-in-the-middle). `Report::part_gaps` lists the gap and `Report::reached_end` is false. |
 | Part 0 is missing | The pass visits no part and the state is empty. |
 | A file is cut off inside its packets | There is no report. If the header places results beyond the end of the file, `Recording::from_paths` already fails, and the CLI names the input by its position. Otherwise the pass fails, and `RecordingError` names the part and the last packet read. Leave the damaged last part out to get the state before it. |
 | A file is cut off inside its results | The state is complete. If no later visited part has a results section, `Report::final_results` fails and the CLI exits with status 3. Otherwise the damage is not reported. |
@@ -123,6 +124,19 @@ Use the final statistics for scores and player deaths. No count gives a complete
 
 `RecordingError::is_truncated` tells that data ended before a recorded length. A damaged length in a complete file looks the same.
 
+### Missing parts in the middle
+
+The successor of a server's part 0 is 1, and of an odd part the next odd one. A client's successor is taken to be the next number, because no client recording with several parts was available. If clients number like servers, a complete one is reported with gaps, but no gap is overlooked.
+
+Entities can be removed, IDs reused and owners changed in a missing part, so everything known ends there:
+
+- States after a gap have `StateScope::SinceMissingPart` and hold what was recorded since. References to older entities give `EntityGap::BeforeEntry`.
+- A time between the last clock before the gap and the first one after it has no state (`CutoffStatus::MissingPart`). If both are equal, that time has none either. A lookup by packet tells the sides apart.
+- No track or health comparison continues, and ground deltas need a new base.
+- The account of a slot is unknown until it is recorded again. A `PlayerRecord` keeps only values from times when its account is known. A name, team or statistic recorded in between belongs to no record. Statistics that change in between are timeline entries that name the slot.
+
+No available recording has such a gap. Synthetic tests cover it for both formats and recorders.
+
 ### Seek entry
 
-Server recordings contain seek snapshots. `reconstruct_from_seek` starts at one of them. The snapshot holds player references and reflected unit states, but no entities, vehicles or motion. The report is always partial and each summary carries `StateScope::SinceSeekEntry`. Use it to inspect a snapshot, not to get a world state.
+Server recordings contain seek snapshots. `reconstruct_from_seek` starts at one of them. The snapshot holds player references, reflected unit states and the state of the mission, but no entities, vehicles or motion. Weapon observations and projectiles therefore belong to no vehicle. The report is always partial and each summary carries `StateScope::SinceSeekEntry`. Use it to inspect a snapshot, not to get a world state.

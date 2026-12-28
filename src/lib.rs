@@ -17,7 +17,13 @@
 //! | Vehicle model, type and owner | always | [`Report::vehicles`], [`Report::vehicle`] |
 //! | Player and vehicle association | always | [`WorldState::player`], [`Report::player_history`] |
 //! | Movement | [`Options::max_track_points`] | [`Report::tracks`] |
+//! | Turret angles, firing and sensor targets | [`Options::max_weapon_observations`] | [`Report::weapons`] |
+//! | Projectile trajectories | [`Options::max_projectile_samples`] | [`Report::projectiles`] |
+//! | Launches, hits and explosions with their vehicles and projectiles | the two options above and the timeline | [`Report::combat`] |
+//! | Tickets, zones, airfields, tasks and the phases of the match | [`Options::max_mission_events`] | [`Report::mission`] |
+//! | Captures with the credited players, and the result of the match | the timeline and the mission | [`players::Players::captures`], [`players::Players::outcome`] |
 //! | Gameplay, damage, names, chat and statistics | [`Options::max_timeline_events`] | [`Report::timeline`] |
+//! | History of one player | the timeline, and the options whose records it should hold | [`combat::Combat::players`] |
 //! | Final results | always | [`Report::final_results`] |
 //! | Missing context | always | [`Report::reached_end`], [`Report::coverage`], [`Report::is_partial`] |
 //!
@@ -37,11 +43,16 @@
 //! # Ok::<(), wrpl_reconstruct::RecordingError>(())
 //! ```
 
+pub mod combat;
 mod decode;
 mod error;
+pub mod mission;
+pub mod players;
+pub mod projectiles;
 mod state;
 pub mod stats;
 pub mod timeline;
+pub mod weapons;
 mod world;
 
 /// The parser whose types appear in this API. Use it through this re-export.
@@ -52,9 +63,9 @@ pub use error::RecordingError;
 pub use state::{
     AircraftState, Association, AssociationGap, Coverage, CurrentClaim, EntityGap, EntityState,
     Episode, Event, EventKind, Freshness, GroundSource, GroundState, Issue, IssueCount,
-    MODEL_MAX_BYTES, Metric, Motion, Observation, PlayerSlot, PlayerState, Pose, PositionFrame,
-    Provenance, RemovalState, StateScope, Summary, Track, TrackPoint, UnattachedStatus, UnitIndex,
-    UnitState, Vehicle, VehicleInfo, WorldState, replay_time,
+    MODEL_MAX_BYTES, Metric, Moment, Motion, Observation, PlayerSlot, PlayerState, Pose,
+    PositionFrame, Provenance, RemovalState, StateScope, Summary, Track, TrackPoint,
+    UnattachedStatus, UnitIndex, UnitState, Vehicle, VehicleInfo, WorldState, replay_time,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,13 +111,28 @@ pub struct Options {
     /// Retain tracks only for these full ECS IDs (every episode of each).
     /// `None` keeps tracks for every vehicle.
     pub track_entities: Option<BTreeSet<EntityId>>,
-    /// Retain the first this many [`timeline::GameplayEvent`]s (and as many
-    /// displaced player records). Later ones are counted in
+    /// Retain the first this many [`timeline::GameplayEvent`]s, and displaced
+    /// player records with as many statistics. Later ones are counted in
     /// [`timeline::Timeline`]. With zero, no gameplay message is decoded and
     /// [`Report::timeline`] is `None`. The timeline never changes another
     /// report field or whether the reconstruction succeeds. Its own decode and
     /// limit failures are counted in [`timeline::Timeline::issues`].
     pub max_timeline_events: usize,
+    /// Retain the first this many weapon observations ([`weapons::Weapons`]).
+    /// Each turret slot of a record counts as one. All lists end at the first that
+    /// does not fit. Zero decodes none and leaves [`Report::weapons`] `None`. They
+    /// never change another report field or whether the reconstruction succeeds.
+    pub max_weapon_observations: usize,
+    /// Retain projectiles and the first this many of their observations
+    /// ([`projectiles::Projectiles`]). Zero decodes none and leaves
+    /// [`Report::projectiles`] `None`. Projectiles never change another report
+    /// field or whether the reconstruction succeeds.
+    pub max_projectile_samples: usize,
+    /// Retain the first this many mission events, objectives and areas
+    /// ([`mission::Mission`]). Zero decodes none and leaves [`Report::mission`]
+    /// `None`. The mission never changes another report field or whether the
+    /// reconstruction succeeds.
+    pub max_mission_events: usize,
 }
 
 impl Default for Options {
@@ -121,12 +147,16 @@ impl Default for Options {
             max_track_points: 0,
             track_entities: None,
             max_timeline_events: 0,
+            max_weapon_observations: 0,
+            max_projectile_samples: 0,
+            max_mission_events: 0,
         }
     }
 }
 
 /// Whether a requested cutoff can be located in the observed stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CutoffStatus {
     /// Prefix through every consecutively observed packet at or below the cutoff.
     ObservedPrefix,
@@ -143,6 +173,9 @@ pub enum CutoffStatus {
     ClockRegression,
     /// Seek entry only: the cutoff precedes the snapshot's packet clock.
     BeforeEntry,
+    /// The cutoff lies between the last clock before a missing part and the first
+    /// one after it, or is equal to both ([`Report::part_gaps`]).
+    MissingPart,
 }
 
 /// A position between two packets of one part. Unlike a clock cutoff or a
@@ -186,6 +219,28 @@ pub struct SeekEntry {
     pub continuation_packet: Option<u64>,
 }
 
+/// A place where parts are missing in the middle: a part links to another one than
+/// its successor. The successor of a server's part 0 is 1, of an odd part
+/// the next odd one and of a seek snapshot the next part. No client recording
+/// with several parts is known, so its successor is taken to be the next number. If a
+/// client leaves out numbers for another reason, this reports too many gaps, not
+/// too few.
+///
+/// Every state after it has [`StateScope::SinceMissingPart`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartGap {
+    pub from_part: u16,
+    pub to_part: u16,
+    /// The first packet after the gap, if there is one.
+    pub next: Option<PacketProvenance>,
+    /// The packet clock before the gap.
+    pub last_ms: Option<u32>,
+    /// The first packet clock after it. It can come later than [`Self::next`].
+    pub next_ms: Option<u32>,
+    /// The lowest clock after it. The clock can go back.
+    pub(crate) lowest_ms: Option<u32>,
+}
+
 /// The state at a requested packet-clock cutoff. `state` is `None` when the
 /// cutoff cannot be located (see [`CutoffStatus`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,9 +256,16 @@ pub struct Cutoff<T> {
 /// it carries [`StateScope::SinceSeekEntry`] and lacks what the skipped
 /// prefix would have supplied.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Report {
     pub entry: Entry,
+    /// The slot of the recording client. `None` for a server.
+    pub recorder: Option<PlayerSlot>,
     pub completion: StreamCompletion,
+    /// Missing parts between visited ones, in the order of the traversal. A part that
+    /// is missing where the links lead ends the traversal instead
+    /// ([`StreamCompletion::outcome`]).
+    pub part_gaps: Vec<PartGap>,
     pub coverage: Coverage,
     /// One per distinct [`Options::summary_times_ms`], in time order.
     pub summaries: Vec<Cutoff<Summary>>,
@@ -225,6 +287,13 @@ pub struct Report {
     pub tracks: Vec<Track>,
     /// Gameplay timeline, if [`Options::max_timeline_events`] requested one.
     pub timeline: Option<timeline::Timeline>,
+    /// Weapon observations, if [`Options::max_weapon_observations`] requested
+    /// them.
+    pub weapons: Option<weapons::Weapons>,
+    /// Projectiles, if [`Options::max_projectile_samples`] requested them.
+    pub projectiles: Option<projectiles::Projectiles>,
+    /// The mission, if [`Options::max_mission_events`] requested it.
+    pub mission: Option<mission::Mission>,
 }
 
 impl<T> Cutoff<T> {
@@ -238,6 +307,16 @@ impl<T> Cutoff<T> {
     }
 }
 
+/// Withdraws the last cutoff if it has a time that is also after a missing part.
+fn hide<T>(cutoffs: &mut [Cutoff<T>], time: u32) {
+    if let Some(last) = cutoffs.last_mut()
+        && last.requested_ms == time
+    {
+        last.status = CutoffStatus::MissingPart;
+        last.state = None;
+    }
+}
+
 impl Report {
     /// Whether this is a complete chronological traversal without anomalies.
     /// Always false for a seek entry, whose state is partial by construction.
@@ -245,7 +324,7 @@ impl Report {
     /// have an anomaly, such as a clock regression. To detect a missing
     /// ordinary part, use [`Report::reached_end`].
     pub fn is_clean(&self) -> bool {
-        self.entry == Entry::Ordinary && self.completion.is_clean_complete()
+        self.entry == Entry::Ordinary && self.visited_stream_is_clean()
     }
 
     /// Whether the state lacks everything from before a seek snapshot.
@@ -255,8 +334,14 @@ impl Report {
 
     /// Whether the traversal followed the recording to its end marker without
     /// leaving out an ordinary part after the entry. False when one is missing
-    /// or the recording stops early. Unread seek snapshots do not count.
+    /// ([`Self::part_gaps`]) or the recording stops early. Unread seek snapshots
+    /// do not count.
     pub fn reached_end(&self) -> bool {
+        self.part_gaps.is_empty() && self.tail_is_complete()
+    }
+
+    /// Whether the last packet read is the end of the recording.
+    pub(crate) fn tail_is_complete(&self) -> bool {
         let anchor = match self.entry {
             Entry::Ordinary => None,
             Entry::Seek(seek) => Some(seek.anchor_part),
@@ -270,7 +355,7 @@ impl Report {
     pub fn visited_stream_is_clean(&self) -> bool {
         let done = &self.completion;
         match self.entry {
-            Entry::Ordinary => done.is_clean_complete(),
+            Entry::Ordinary => done.is_clean_complete() && self.part_gaps.is_empty(),
             Entry::Seek(_) => {
                 self.reached_end()
                     && done.omitted_anomalies == 0
@@ -366,6 +451,10 @@ pub fn reconstruct<S: PartSource>(
 ///   index is bound and no association resolves. Motion samples are
 ///   [`Issue::UnitIndexBeforeEntry`].
 /// - Ground histories start empty ([`Issue::GroundBaseBeforeEntry`]).
+/// - Weapon observations need a vehicle, so all of them are counted in
+///   [`weapons::Weapons::unresolved`].
+/// - No projectile is known, so [`projectiles::Projectiles::unattached`] holds
+///   every sample and explosion.
 ///
 /// Fails with [`Error::BadLayout`] unless `anchor_part` is one of
 /// [`Recording::seek_snapshots`].
@@ -431,6 +520,18 @@ fn pass<S: PartSource>(
     if options.max_timeline_events > 0 {
         world.enable_timeline(options.max_timeline_events);
     }
+    if options.max_weapon_observations > 0 {
+        world.weapons = Some(weapons::State::new(options.max_weapon_observations));
+    }
+    if options.max_projectile_samples > 0 {
+        world.projectiles = Some(projectiles::State::new(options.max_projectile_samples));
+    }
+    if options.max_mission_events > 0
+        && let Some(first) = recording.parts().next()
+    {
+        let setup = mission::MissionSetup::new(first.header());
+        world.mission = Some(mission::State::new(setup, options.max_mission_events));
+    }
     // Cutoff -> (summary requested, snapshot requested).
     let mut cutoffs = BTreeMap::<u32, (bool, bool)>::new();
     for &t in &options.summary_times_ms {
@@ -456,6 +557,9 @@ fn pass<S: PartSource>(
     let mut clock = None;
     let mut clock_regressed = false;
     let mut terminated_part = false;
+    let mut part_gaps = Vec::<PartGap>::new();
+    // Between a missing part and the first clock after it.
+    let mut in_gap = false;
     let completion = loop {
         let reached = match stream.next_event()? {
             Some(StreamEvent::PartStart(start)) => {
@@ -466,6 +570,11 @@ fn pass<S: PartSource>(
             Some(StreamEvent::Packet(packet)) => {
                 let at = packet.provenance;
                 place.last_packet = Some(at);
+                // Several gaps if a part between them is empty.
+                let open = part_gaps.iter_mut().rev();
+                for gap in open.take_while(|gap| gap.next.is_none()) {
+                    gap.next = Some(at);
+                }
                 let reached = Boundary::AfterPacket {
                     part: at.part_number,
                     index: at.packet_index_in_part,
@@ -493,16 +602,14 @@ fn pass<S: PartSource>(
                     }
                     while !clock_regressed && cutoffs.peek().is_some_and(|&(t, _)| t < time) {
                         if let Some(cutoff) = cutoffs.next() {
-                            if entry
-                                .and_then(|e| e.time_ms)
-                                .is_some_and(|anchor_ms| cutoff.0 < anchor_ms)
-                            {
-                                unlocatable(
-                                    cutoff,
-                                    CutoffStatus::BeforeEntry,
-                                    &mut summaries,
-                                    &mut snapshots,
-                                );
+                            let anchor_ms = entry.and_then(|e| e.time_ms);
+                            let refused = if anchor_ms.is_some_and(|anchor| cutoff.0 < anchor) {
+                                Some(CutoffStatus::BeforeEntry)
+                            } else {
+                                in_gap.then_some(CutoffStatus::MissingPart)
+                            };
+                            if let Some(status) = refused {
+                                unlocatable(cutoff, status, &mut summaries, &mut snapshots);
                             } else {
                                 prefix(
                                     cutoff,
@@ -515,9 +622,24 @@ fn pass<S: PartSource>(
                             }
                         }
                     }
+                    if in_gap && clock == Some(time) {
+                        hide(&mut summaries, time);
+                        hide(&mut snapshots, time);
+                    }
                     clock = Some(time);
+                    if let Some(gap) = part_gaps.last_mut() {
+                        gap.lowest_ms = Some(gap.lowest_ms.map_or(time, |low| low.min(time)));
+                    }
+                    let open = part_gaps.iter_mut().rev();
+                    for gap in open.take_while(|gap| gap.next_ms.is_none()) {
+                        gap.next_ms = Some(time);
+                    }
+                    in_gap = false;
                 }
                 decoder.apply(packet, &mut world)?;
+                if let (Some(mission), Some(time)) = (&mut world.mission, replay_time(at)) {
+                    mission.tick(time);
+                }
                 terminated_part =
                     matches!(kind, Some(PacketType::EndMarker | PacketType::NextSegment));
                 reached
@@ -526,6 +648,35 @@ fn pass<S: PartSource>(
             Some(StreamEvent::StreamEnd(done)) => break done,
             Some(StreamEvent::Continuation(next)) => {
                 place.part = Some(next.to_part);
+                let successor = next.expected_server_target;
+                let successor = successor.or_else(|| next.from_part.checked_add(1));
+                if successor != Some(next.to_part) {
+                    while !clock_regressed
+                        && let Some(cutoff) = cutoffs.next_if(|&(t, _)| Some(t) <= clock)
+                    {
+                        prefix(
+                            cutoff,
+                            clock,
+                            &world,
+                            &mut budget,
+                            &mut summaries,
+                            &mut snapshots,
+                        )?;
+                    }
+                    in_gap = true;
+                    let last = place.last_packet;
+                    let packet = last.map_or(0, |at| at.stream_packet_index + 1);
+                    decoder.enter_after_gap();
+                    world.enter_after_gap(next.to_part, packet);
+                    part_gaps.push(PartGap {
+                        from_part: next.from_part,
+                        to_part: next.to_part,
+                        next: None,
+                        last_ms: clock,
+                        next_ms: None,
+                        lowest_ms: None,
+                    });
+                }
                 continue;
             }
             None => {
@@ -564,10 +715,19 @@ fn pass<S: PartSource>(
         unlocatable(cutoff, status, &mut summaries, &mut snapshots);
     }
     let final_state = world.snapshot(clock);
-    let output = world.finish();
+    let mut lowest: Option<u32> = None;
+    for gap in part_gaps.iter_mut().rev() {
+        lowest = lowest.into_iter().chain(gap.lowest_ms).min();
+        gap.lowest_ms = lowest;
+    }
+    let output = world.finish(&part_gaps);
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),
+        recorder: u16::try_from(recording.identity().player_no)
+            .ok()
+            .map(PlayerSlot),
         completion,
+        part_gaps,
         coverage: output.coverage,
         summaries,
         snapshots,
@@ -580,6 +740,9 @@ fn pass<S: PartSource>(
         vehicles: output.vehicles,
         tracks: output.tracks,
         timeline: output.timeline,
+        weapons: output.weapons,
+        projectiles: output.projectiles,
+        mission: output.mission,
     })
 }
 
