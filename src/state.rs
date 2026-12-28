@@ -88,8 +88,8 @@ impl Moment {
         }
     }
 
-    /// Whether this is a time in a missing part, or one that the packets on both
-    /// sides have.
+    /// Whether this is a time in a missing part, or one from the lowest clock after it
+    /// up to the highest one before.
     pub(crate) fn is_in_gap(self, gap: &PartGap) -> bool {
         let Self::Time(time) = self else {
             return false;

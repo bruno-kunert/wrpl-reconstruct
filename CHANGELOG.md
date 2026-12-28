@@ -10,11 +10,11 @@ Lookups at a time or packet without one known state could give one, or the wrong
 - `Player::statistic_at` gave `NotObserved` for values that a limit had left out, for times before a seek entry, and after a missing part. It is now `TimelineEnded` or `MissingPart`.
 - For times over which the clock goes back, `Players`, `Player` and `VehicleWeapons` could give outdated values. They now give `HistoryGap::Untimed` or `None`.
 - For a time that packets on both sides of a missing part have, `VehicleWeapons` could give turrets, and if the clock goes back, `Players`, `Player` and `Mission` a state. They now give `None` or `MissingPart`.
-- `Mission` gave `NotObserved` for times before a seek entry. It is now `MissionGap::MissingPart`.
+- For times before a seek entry, `Player::vehicle_at` gave no vehicle and `Mission` gave `NotObserved`. Both now give `MissingPart`.
 - `PlayerEntry::current` could give `VehicleGap::MissingPart` for a player without any earlier reference. It is now `NoReference`.
 - After `reconstruct_from_seek`, a cutoff before the seek entry had the status `MissingPart` instead of `BeforeEntry` if a part is missing and the clock goes back below the entry. It had no state in either case.
 
-The API is the same as in 0.2.0, and so is the output for complete recordings whose clock does not go back.
+The API is the same as in 0.2.0. For complete recordings whose clock does not go back, only `Players::at` and `Player::statistic_at` change, and the output of the CLI is the same.
 
 ## 0.2.0
 
