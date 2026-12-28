@@ -14,7 +14,7 @@ Lookups at a time or packet without one known state could give one, or the wrong
 - `PlayerEntry::current` could give `VehicleGap::MissingPart` for a player without any earlier reference. It is now `NoReference`.
 - After `reconstruct_from_seek`, a cutoff before the seek entry had the status `MissingPart` instead of `BeforeEntry` if a part is missing and the clock goes back below the entry. It had no state in either case.
 
-The API is the same as in 0.2.0. For complete recordings whose clock does not go back, only `Players::at` and `Player::statistic_at` change, and the output of the CLI is the same.
+The API is the same as in 0.2.0. For complete recordings read from the start whose clock does not go back, only `Players::at` and `Player::statistic_at` change, and the output of the CLI is the same.
 
 ## 0.2.0
 
