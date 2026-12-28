@@ -1,16 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 ### Fixed
 
-- After `reconstruct_from_seek`, a cutoff before the seek entry had the status `MissingPart` instead of `BeforeEntry` if a part is missing and the clock goes back below the entry. It had no state in either case.
+Lookups at a time or packet without one known state could give one, or the wrong reason:
+
 - `Players::at` gave the first account of a slot for times before its first record. It is now `HistoryGap::NotObserved`, `MissingPart` after a missing part or a seek entry, or `TimelineEnded` if a limit left out the record.
 - `Player::statistic_at` gave `NotObserved` for values that a limit had left out, for times before a seek entry, and after a missing part. It is now `TimelineEnded` or `MissingPart`.
+- For times over which the clock goes back, `Players`, `Player` and `VehicleWeapons` could give outdated values. They now give `HistoryGap::Untimed` or `None`.
+- For a time that packets on both sides of a missing part have, `VehicleWeapons` could give turrets, and if the clock goes back, `Players`, `Player` and `Mission` a state. They now give `None` or `MissingPart`.
 - `Mission` gave `NotObserved` for times before a seek entry. It is now `MissionGap::MissingPart`.
 - `PlayerEntry::current` could give `VehicleGap::MissingPart` for a player without any earlier reference. It is now `NoReference`.
-- For times over which the clock goes back, `Players`, `Player` and `VehicleWeapons` could give outdated values. They now give `HistoryGap::Untimed` or `None`. Lookups by packet are not affected.
-- `VehicleWeapons::at` gave turrets for a time that packets on both sides of a missing part have, if the vehicle was created after it. It is now `None`.
+- After `reconstruct_from_seek`, a cutoff before the seek entry had the status `MissingPart` instead of `BeforeEntry` if a part is missing and the clock goes back below the entry. It had no state in either case.
+
+The API is the same as in 0.2.0, and so is the output for complete recordings whose clock does not go back.
 
 ## 0.2.0
 
