@@ -1991,6 +1991,38 @@ fn an_empty_part_between_two_gaps_leaves_both_open() {
 }
 
 #[test]
+fn a_cutoff_on_both_sides_of_a_missing_part_has_no_state() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    let cases = [
+        (1, 100, CutoffStatus::ObservedPrefix),
+        (3, 100, CutoffStatus::MissingPart),
+        (3, 101, CutoffStatus::ObservedPrefix),
+    ];
+    for (format, (to, clock, status)) in [FORMAT_18C2D, FORMAT_18C37]
+        .into_iter()
+        .flat_map(|f| cases.map(|c| (f, c)))
+    {
+        let before = vec![head(0), head(99), head(100), head(100), next(to)];
+        let after = vec![head(clock), end(200)];
+        let parts = [(0, before), (to, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+        let options = Options {
+            summary_times_ms: vec![99, 100, 102],
+            snapshot_times_ms: vec![100],
+            ..Options::default()
+        };
+        let report = reconstruct(&recording.unwrap(), options).unwrap();
+        let prefix = CutoffStatus::ObservedPrefix;
+        let found = report.summaries.iter().map(|s| s.status);
+        assert_eq!(found.collect::<Vec<_>>(), [prefix, status, prefix]);
+        assert_eq!(report.snapshots[0].status, status);
+        let has_state = report.snapshots[0].state.is_some();
+        assert_eq!(has_state, status == prefix);
+    }
+}
+
+#[test]
 fn a_cut_off_part_is_named_and_never_passes_as_complete() {
     for format in [FORMAT_18C2D, FORMAT_18C37] {
         let [p0, p1] = two_parts(format);

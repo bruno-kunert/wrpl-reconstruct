@@ -477,6 +477,77 @@ fn a_missing_part_ends_what_is_known() {
 }
 
 #[test]
+fn a_time_on_both_sides_of_a_missing_part_is_open() {
+    let missing = Err(MissionGap::MissingPart);
+    let [early, late, first, last] = [900, 700, 400, 300].map(Ok);
+    // The next part, its clock, and the tickets at 99, 100, 103 and 110 ms.
+    let cases = [
+        (1, 100, [early, first, first, last]),
+        (3, 100, [early, missing, first, last]),
+        (3, 90, [missing, missing, first, last]),
+        (3, 105, [early, late, missing, last]),
+    ];
+    for (format, (to, clock, states)) in FORMATS.into_iter().flat_map(|f| cases.map(|c| (f, c))) {
+        let owner = |tickets| if tickets == 900 { 1 } else { 2 };
+        let before = vec![
+            defined(10),
+            state(50, 0, owner(900), 0, 0),
+            tickets(50, 1, 900),
+            state(100, 0, owner(700), 0, 0),
+            tickets(100, 1, 800),
+            tickets(100, 1, 700),
+            next(to),
+        ];
+        let after = vec![
+            defined(clock),
+            state(clock, 0, owner(400), 0, 0),
+            tickets(clock, 1, 400),
+            tickets(110, 1, 300),
+            end(200),
+        ];
+        let parts = [(0, before), (to, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = reconstruct(&open(&parts), options()).unwrap();
+        let mission = mission(&report);
+        let at = |at| Ok(mission.team_at(ONE, at)?.tickets.unwrap().value);
+        let times = [99, 100, 103, 110].map(Moment::Time);
+        assert_eq!(times.map(at), states, "part {to} at {clock} ms");
+        // The zone of the first part is another one after the gap.
+        for (time, tickets) in times.into_iter().zip(states) {
+            let is_after = to == 3 && matches!(tickets, Ok(400 | 300));
+            let zone = objective(ObjectiveClass::Zone, 0, u32::from(is_after));
+            let found = mission.objective_at(zone, time);
+            let found = found.map(|zone| zone.owner.unwrap().value.unwrap().0);
+            assert_eq!(found, tickets.map(owner));
+        }
+        if let [gap] = report.part_gaps[..] {
+            let next = gap.next.unwrap().stream_packet_index;
+            assert_eq!(at(Moment::Packet(next - 1)), late);
+            assert_eq!(at(Moment::Packet(next + 2)), first);
+        }
+
+        // The clock goes back after the gap.
+        let before = part(
+            format,
+            0,
+            SERVER_PLAYER_NO,
+            vec![tickets(50, 1, 900), next(3)],
+        );
+        let after = vec![mpi(200, vec![0; 4]), mpi(40, vec![0; 4]), end(300)];
+        let after = part(format, 3, SERVER_PLAYER_NO, after);
+        let report = reconstruct(&open(&[before, after]), options()).unwrap();
+        let team = |ms| {
+            report
+                .mission
+                .as_ref()
+                .unwrap()
+                .team_at(ONE, Moment::Time(ms))
+        };
+        assert_eq!(team(50).unwrap_err(), MissionGap::MissingPart);
+    }
+}
+
+#[test]
 fn a_seek_entry_starts_with_the_snapshot() {
     let format = FORMAT_18C37;
     let server = |number, packets| part(format, number, SERVER_PLAYER_NO, packets);

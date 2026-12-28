@@ -172,6 +172,49 @@ fn no_state_outlasts_a_missing_part() {
 }
 
 #[test]
+fn a_time_on_both_sides_of_a_missing_part_has_no_old_state() {
+    let turret = |yaw| [Some(([yaw, 0], [0, 0]))];
+    let header = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    // The next part, its clocks, and the state at 99, 100 and 103 ms.
+    let cases = [
+        (1, [100, 110], [Some(0), Some(2), Some(2)]),
+        (3, [100, 110], [Some(0), None, None]),
+        (3, [90, 110], [None, None, None]),
+        (3, [105, 110], [Some(0), Some(2), None]),
+        (3, [105, 100], [Some(0), None, None]),
+    ];
+    for (format, (to, [clock, later], states)) in
+        FORMATS.into_iter().flat_map(|f| cases.map(|c| (f, c)))
+    {
+        let before = vec![
+            header(0),
+            ecs(10, create(A, true, 7, 0, 3)),
+            turrets(format, 50, 1, &turret(1000)),
+            turrets(format, 100, 2, &turret(2000)),
+            turrets(format, 100, 3, &turret(3000)),
+            next(to),
+        ];
+        let after = vec![
+            header(clock),
+            ecs(clock, create(B, false, 8, 0, 3)),
+            turrets(format, later, 4, &turret(4000)),
+            end(200),
+        ];
+        let parts = [(0, before), (to, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run(&parts, options());
+        let vehicle = &report.weapons.as_ref().unwrap().vehicles[0];
+        let found = [99, 100, 103].map(|ms| vehicle.at(Moment::Time(ms)));
+        assert_eq!(found, states.map(|i| i.map(|i: usize| &vehicle.states[i])));
+        if let [gap] = report.part_gaps[..] {
+            let next = gap.next.unwrap().stream_packet_index;
+            let found = [next - 1, next].map(|packet| vehicle.at(Moment::Packet(packet)));
+            assert_eq!(found, [Some(&vehicle.states[2]), None]);
+        }
+    }
+}
+
+#[test]
 fn a_time_finds_only_states_and_removals_with_a_clock() {
     for format in FORMATS {
         let slot = [Some(([1000, 0], [0, 0]))];

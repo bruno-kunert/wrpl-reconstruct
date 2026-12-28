@@ -174,7 +174,7 @@ pub enum CutoffStatus {
     /// Seek entry only: the cutoff precedes the snapshot's packet clock.
     BeforeEntry,
     /// The cutoff lies between the last clock before a missing part and the first
-    /// one after it ([`Report::part_gaps`]).
+    /// one after it, or is equal to both ([`Report::part_gaps`]).
     MissingPart,
 }
 
@@ -237,6 +237,8 @@ pub struct PartGap {
     pub last_ms: Option<u32>,
     /// The first packet clock after it. It can come later than [`Self::next`].
     pub next_ms: Option<u32>,
+    /// The lowest clock after it. The clock can go back.
+    pub(crate) lowest_ms: Option<u32>,
 }
 
 /// The state at a requested packet-clock cutoff. `state` is `None` when the
@@ -302,6 +304,16 @@ impl<T> Cutoff<T> {
             self.status = CutoffStatus::ClockRegression;
             self.state = None;
         }
+    }
+}
+
+/// Withdraws the last cutoff if it has a time that is also after a missing part.
+fn hide<T>(cutoffs: &mut [Cutoff<T>], time: u32) {
+    if let Some(last) = cutoffs.last_mut()
+        && last.requested_ms == time
+    {
+        last.status = CutoffStatus::MissingPart;
+        last.state = None;
     }
 }
 
@@ -610,7 +622,14 @@ fn pass<S: PartSource>(
                             }
                         }
                     }
+                    if in_gap && clock == Some(time) {
+                        hide(&mut summaries, time);
+                        hide(&mut snapshots, time);
+                    }
                     clock = Some(time);
+                    if let Some(gap) = part_gaps.last_mut() {
+                        gap.lowest_ms = Some(gap.lowest_ms.map_or(time, |low| low.min(time)));
+                    }
                     let open = part_gaps.iter_mut().rev();
                     for gap in open.take_while(|gap| gap.next_ms.is_none()) {
                         gap.next_ms = Some(time);
@@ -655,6 +674,7 @@ fn pass<S: PartSource>(
                         next: None,
                         last_ms: clock,
                         next_ms: None,
+                        lowest_ms: None,
                     });
                 }
                 continue;
@@ -695,6 +715,11 @@ fn pass<S: PartSource>(
         unlocatable(cutoff, status, &mut summaries, &mut snapshots);
     }
     let final_state = world.snapshot(clock);
+    let mut lowest: Option<u32> = None;
+    for gap in part_gaps.iter_mut().rev() {
+        lowest = lowest.into_iter().chain(gap.lowest_ms).min();
+        gap.lowest_ms = lowest;
+    }
     let output = world.finish(&part_gaps);
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),

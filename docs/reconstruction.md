@@ -131,7 +131,7 @@ The successor of a server's part 0 is 1, and of an odd part the next odd one. A 
 Entities can be removed, IDs reused and owners changed in a missing part, so everything known ends there:
 
 - States after a gap have `StateScope::SinceMissingPart` and hold what was recorded since. References to older entities give `EntityGap::BeforeEntry`.
-- A time between the last clock before the gap and the first one after it has no state (`CutoffStatus::MissingPart`).
+- A time between the last clock before the gap and the first one after it has no state (`CutoffStatus::MissingPart`). If both are equal, that time has none either. A lookup by packet tells the sides apart.
 - No track or health comparison continues, and ground deltas need a new base.
 - The account of a slot is unknown until it is recorded again. A `PlayerRecord` keeps only values from times when its account is known. A name, team or statistic recorded in between belongs to no record. Statistics that change in between are timeline entries that name the slot.
 

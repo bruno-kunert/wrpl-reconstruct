@@ -104,12 +104,7 @@ impl VehicleWeapons {
     /// be omitted. By time, also `None` if a later state, the removal or the end is
     /// in a packet without a clock.
     pub fn at(&self, at: Moment) -> Option<&Observation<TurretState>> {
-        let is_lost = self.lost.is_some_and(|gap| match at {
-            Moment::Packet(_) => gap
-                .next
-                .is_some_and(|next| at.includes(next).unwrap_or(true)),
-            Moment::Time(time) => gap.last_ms.is_none_or(|last| last < time),
-        });
+        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap));
         let mut last = [self.removed, self.ended].into_iter().flatten();
         if is_lost || last.any(|last| at.includes(last).unwrap_or(true)) {
             return None;

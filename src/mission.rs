@@ -387,6 +387,7 @@ pub enum MissionGap {
     /// The lists ended at their limit before ([`Mission::ended`]).
     Ended,
     /// The moment lies in a missing part, or the objective was defined before one.
+    /// Also a time that packets on both sides of one have.
     MissingPart,
     /// Another definition took over the objective's index.
     Replaced,
@@ -554,17 +555,18 @@ impl Mission {
                 Moment::Packet(packet) => next.is_some_and(|next| next <= packet),
                 Moment::Time(ms) => {
                     // The clock can go back below the first one after the gap.
-                    gap.next_ms.is_some_and(|next| next <= ms)
+                    gap.lowest_ms.is_some_and(|next| next <= ms)
                         || next.is_some_and(|next| before(next) < end)
                 }
             };
-            if let (true, Some(next)) = (resumed, next) {
-                return Ok(before(next).min(end)..end);
-            }
+            // A time can be on neither or on both sides.
             if let Moment::Time(ms) = at
-                && gap.last_ms.is_none_or(|last| last < ms)
+                && gap.last_ms.is_some_and(|last| ms <= last) == resumed
             {
                 return Err(MissionGap::MissingPart);
+            }
+            if let (true, Some(next)) = (resumed, next) {
+                return Ok(before(next).min(end)..end);
             }
         }
         Ok(0..end)
@@ -746,11 +748,8 @@ impl Players<'_> {
                 (award.award.as_deref(), slot, event.repeat_of)
             {
                 let packet = event.at.stream_packet_index;
-                let holder = self
-                    .at(crate::PlayerSlot(slot), Moment::Packet(packet))
-                    .ok();
-                let holder = holder.filter(|p| p.is_confirmed_at(packet));
-                if let Some(player) = holder {
+                let slot = crate::PlayerSlot(slot);
+                if let Ok(player) = self.at(slot, Moment::Packet(packet)) {
                     winners.insert(player.id);
                 }
             }

@@ -192,7 +192,8 @@ pub enum HistoryGap {
     NotObserved,
     /// The timeline ended before the moment.
     TimelineEnded,
-    /// The time lies in a missing part.
+    /// The moment is in a missing part, or nothing about the value was recorded
+    /// since one. Also a time that packets on both sides of one have.
     MissingPart,
     /// A packet without a clock can have changed the value before the time. A
     /// lookup by packet has no such gap.
@@ -236,9 +237,9 @@ pub struct Player<'a> {
     pub history: Vec<PlayerEntry<'a>>,
     statistics: BTreeMap<Stat, Vec<Observation<i32>>>,
     report: &'a Report,
-    /// From the first packet after a missing part to the one that records the
-    /// account again, if there is one.
-    unconfirmed: Vec<(u64, Option<u64>)>,
+    /// Missing parts, as places in the gaps of the report, each with the packet
+    /// after it that records the account again, if there is one.
+    unconfirmed: Vec<(usize, Option<PacketProvenance>)>,
 }
 
 /// One record about a player.
@@ -483,19 +484,20 @@ impl Combat<'_> {
                 walk.holder(slot);
             }
         }
-        let mut gaps = report.part_gaps.iter().filter_map(|gap| gap.next);
+        let gaps = report.part_gaps.iter().enumerate();
+        let mut gaps = gaps.filter_map(|(i, gap)| Some((i, gap.next?)));
         let mut gap = gaps.next();
         for entry in self.entries() {
-            while let Some(at) = gap
+            while let Some((i, at)) = gap
                 && at.stream_packet_index <= entry.at.stream_packet_index
             {
-                walk.cross(at);
+                walk.cross(i, at);
                 gap = gaps.next();
             }
             walk.entry(entry);
         }
-        for at in gap.into_iter().chain(gaps) {
-            walk.cross(at);
+        for (i, at) in gap.into_iter().chain(gaps) {
+            walk.cross(i, at);
         }
         let mut list: Vec<_> = walk.list.into_iter().map(|h| h.player).collect();
         list.sort_by_key(|p| p.id);
@@ -524,10 +526,11 @@ impl<'a> Players<'a> {
     /// recorded again since a missing part.
     pub(crate) fn unconfirmed(&self) -> Vec<Range<u64>> {
         let all = self.list.iter().flat_map(|player| {
-            let replaced = player.replaced.map(|at| at.stream_packet_index);
-            let until = move |until: Option<u64>| until.or(replaced).unwrap_or(u64::MAX);
-            let intervals = player.unconfirmed.iter();
-            intervals.map(move |&(from, to)| from..until(to))
+            player.unconfirmed.iter().filter_map(|&(gap, until)| {
+                let until = until.or(player.replaced);
+                let until = until.map_or(u64::MAX, |at| at.stream_packet_index);
+                Some(self.report.part_gaps[gap].next?.stream_packet_index..until)
+            })
         });
         let mut all: Vec<_> = all.collect();
         all.sort_unstable_by_key(|packets| packets.start);
@@ -559,12 +562,17 @@ impl<'a> Players<'a> {
     }
 
     /// The holder of a slot at a moment. An account counts from the first packet
-    /// that names it, which can follow the actual change.
+    /// that names it, which can follow the actual change. After a missing part, the
+    /// holder is not known until its account is recorded again.
     pub fn at(&self, slot: PlayerSlot, at: Moment) -> Result<&Player<'a>, HistoryGap> {
         known_at(self.report, at)?;
         let holders = self.of_slot(slot);
         let last = at.latest(holders, |player| player.since)?;
-        last.ok_or(HistoryGap::NotObserved)
+        let holder = last.ok_or(HistoryGap::NotObserved)?;
+        match holder.confirmed_at(at)? {
+            true => Ok(holder),
+            false => Err(HistoryGap::MissingPart),
+        }
     }
 
     /// The results row of each player in [`Self::list`], by account. `None` if no
@@ -610,9 +618,23 @@ impl<'a> Player<'a> {
     /// packet. Otherwise, another one can have the slot. Always true before the
     /// first missing part.
     pub fn is_confirmed_at(&self, packet: u64) -> bool {
-        let next = self.unconfirmed.partition_point(|u| u.0 <= packet);
-        let last = next.checked_sub(1).map(|i| self.unconfirmed[i].1);
-        last.is_none_or(|until| until.is_some_and(|until| until <= packet))
+        self.confirmed_at(Moment::Packet(packet)).unwrap_or(false)
+    }
+
+    fn confirmed_at(&self, at: Moment) -> Result<bool, Untimed> {
+        let is_past = |&(gap, _): &(usize, _)| !at.is_before(&self.report.part_gaps[gap]);
+        let next = match at {
+            Moment::Packet(_) => self.unconfirmed.partition_point(is_past),
+            Moment::Time(_) => {
+                let last = self.unconfirmed.iter().rposition(is_past);
+                last.map_or(0, |last| last + 1)
+            }
+        };
+        match next.checked_sub(1).map(|last| self.unconfirmed[last].1) {
+            None => Ok(true),
+            Some(None) => Ok(false),
+            Some(Some(until)) => at.includes(until),
+        }
     }
 
     fn is_unconfirmed(&self) -> bool {
@@ -630,15 +652,14 @@ impl<'a> Player<'a> {
     pub fn vehicle_at(&self, at: Moment) -> Result<Option<&PlayerVehicle>, HistoryGap> {
         known_at(self.report, at)?;
         let last = at.latest(&self.vehicles, |vehicle| Some(vehicle.from))?;
+        let last = last.filter(|vehicle| !self.crosses_gap(vehicle.from, at));
         let Some((vehicle, until)) = last.and_then(|v| Some((v, v.until?))) else {
             return Ok(last);
         };
         // The first packet after a missing part can be without a clock.
-        if let Moment::Time(time) = at
-            && let Some(gap) = self.report.part_gaps.iter().find(|g| g.next == Some(until))
-        {
-            let is_before = gap.last_ms.is_some_and(|last| time <= last);
-            return Ok(is_before.then_some(vehicle));
+        let mut gaps = self.report.part_gaps.iter();
+        if gaps.any(|gap| gap.next == Some(until)) {
+            return Ok(last);
         }
         Ok((!at.includes(until)?).then_some(vehicle))
     }
@@ -654,11 +675,23 @@ impl<'a> Player<'a> {
         self.statistics.get(&stat).map_or(&[], |values| values)
     }
 
-    /// The latest value of a statistic that was recorded up to a moment.
+    /// The latest value of a statistic that was recorded up to a moment. One from
+    /// before a missing part is not known to be valid after it.
     pub fn statistic_at(&self, stat: Stat, at: Moment) -> Result<Observation<i32>, HistoryGap> {
         known_at(self.report, at)?;
         let last = at.latest(self.statistic(stat), |value| Some(value.at))?;
-        last.copied().ok_or(HistoryGap::NotObserved)
+        let value = *last.ok_or(HistoryGap::NotObserved)?;
+        match self.crosses_gap(value.at, at) {
+            true => Err(HistoryGap::MissingPart),
+            false => Ok(value),
+        }
+    }
+
+    /// Whether a part is missing between a record and a moment.
+    fn crosses_gap(&self, recorded: PacketProvenance, at: Moment) -> bool {
+        let recorded = Moment::Packet(recorded.stream_packet_index);
+        let mut gaps = self.report.part_gaps.iter();
+        gaps.any(|gap| recorded.is_before(gap) && !at.is_before(gap))
     }
 }
 
@@ -681,8 +714,8 @@ struct Walk<'a> {
     list: Vec<Holder<'a>>,
     ids: BTreeMap<PlayerId, usize>,
     slots: BTreeMap<PlayerSlot, Slot>,
-    /// The packet after the last missing part.
-    crossed: Option<u64>,
+    /// The last missing part before, as a place in the gaps of the report.
+    crossed: Option<usize>,
     /// Every identified vehicle.
     claims: BTreeMap<Episode, Claim>,
     /// The launcher of each projectile with its owner, both at the creation.
@@ -740,7 +773,7 @@ impl<'a> Walk<'a> {
             return known.holder;
         }
         let holder = self.add(PlayerId { slot, occupancy: 0 });
-        let unconfirmed = self.crossed.map(|from| (from, None));
+        let unconfirmed = self.crossed.map(|gap| (gap, None));
         self.list[holder].player.unconfirmed.extend(unconfirmed);
         self.slots.insert(slot, Slot { holder, open: None });
         holder
@@ -845,8 +878,8 @@ impl<'a> Walk<'a> {
     }
 
     /// After a missing part, every known reference can be out of date.
-    fn cross(&mut self, at: PacketProvenance) {
-        self.crossed = Some(at.stream_packet_index);
+    fn cross(&mut self, gap: usize, at: PacketProvenance) {
+        self.crossed = Some(gap);
         let holders = self.slots.values_mut().map(|slot| {
             slot.open = None;
             slot.holder
@@ -854,8 +887,7 @@ impl<'a> Walk<'a> {
         for player in holders.collect::<Vec<_>>() {
             let known = &mut self.list[player];
             if !known.player.is_unconfirmed() {
-                let from = at.stream_packet_index;
-                known.player.unconfirmed.push((from, None));
+                known.player.unconfirmed.push((gap, None));
             }
             known.reference = Err(VehicleGap::MissingPart);
             self.settle(player, at);
@@ -969,7 +1001,7 @@ impl<'a> Walk<'a> {
                 }
                 let player = self.holder(*slot);
                 if let Some((_, until @ None)) = self.list[player].player.unconfirmed.last_mut() {
-                    *until = Some(at.stream_packet_index);
+                    *until = Some(at);
                 }
                 let event = PlayerEvent::Identified { name };
                 self.push(Ok(player), None, event, source);

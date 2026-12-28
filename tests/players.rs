@@ -896,7 +896,9 @@ fn packets_without_a_clock_leave_no_outdated_value() {
         let report = run_parts(&parts, options());
         let combat = report.combat();
         let players = combat.players().unwrap();
-        let player = players.at(PlayerSlot(3), Moment::Time(5000)).unwrap();
+        let holder = players.at(PlayerSlot(3), Moment::Time(5000));
+        assert_eq!(holder.unwrap_err(), HistoryGap::MissingPart);
+        let player = of(&players, first(3));
         let at = |ms| player.vehicle_at(Moment::Time(ms)).map(|v| v.is_some());
         assert_eq!(at(15), Ok(true));
         assert_eq!(at(500), Err(HistoryGap::MissingPart));
@@ -927,6 +929,105 @@ fn packets_without_a_clock_leave_no_outdated_value() {
         let kills = |ms| player.statistic_at(Stat::Kills, Moment::Time(ms));
         assert_eq!(kills(500).unwrap_err(), HistoryGap::Untimed);
         assert_eq!(kills(1010).unwrap().value, 8);
+    }
+}
+
+#[test]
+fn a_time_on_both_sides_of_a_missing_part_is_open() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    let named = |time| vars(time, 3, |v| v.account = Some(1001));
+    let kills = |time, kills| vars(time, 3, |v| v.kills_deaths = Some((kills, 0)));
+    let missing = Err(HistoryGap::MissingPart);
+    let [early, late] = [1, 3].map(|kills| Ok((Some(A), kills)));
+    let [first, last] = [7, 8].map(|kills| Ok((Some(B), kills)));
+    // The next part, its clock, and the state at 99, 100, 103 and 110 ms.
+    let cases = [
+        (1, 100, [early, first, first, last]),
+        (3, 100, [early, missing, first, last]),
+        (3, 90, [missing, missing, first, last]),
+        (3, 105, [early, late, missing, last]),
+    ];
+    for (format, (to, clock, states)) in FORMATS.into_iter().flat_map(|f| cases.map(|c| (f, c))) {
+        let before = vec![
+            head(0),
+            named(5),
+            ecs(10, create(A, true, 7, 3, 3)),
+            refer(15, 3, A),
+            kills(50, 1),
+            kills(100, 2),
+            kills(100, 3),
+            next(to),
+        ];
+        let after = vec![
+            head(clock),
+            named(clock),
+            kills(clock, 7),
+            ecs(clock, create(B, false, 8, 3, 3)),
+            refer(clock, 3, B),
+            // The recording ends here, without an end marker.
+            kills(110, 8),
+        ];
+        let parts = [(0, before), (to, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run_parts(&parts, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let at = |at| {
+            let player = players.at(PlayerSlot(3), at)?;
+            let vehicle = player.vehicle_at(at)?.map(|v| v.episode.entity);
+            Ok((vehicle, player.statistic_at(Stat::Kills, at)?.value))
+        };
+        let found = [99, 100, 103, 110].map(|ms| at(Moment::Time(ms)));
+        assert_eq!(found, states, "part {to} at {clock} ms");
+        assert_eq!(at(Moment::Packet(u64::MAX)), last);
+        if let [gap] = report.part_gaps[..] {
+            let next = gap.next.unwrap().stream_packet_index;
+            assert_eq!(at(Moment::Packet(next - 1)), late);
+            assert_eq!(at(Moment::Packet(next)), missing);
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_goes_back_brings_no_old_state_across_a_missing_part() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    let kills = |time, kills| vars(time, 3, |v| v.kills_deaths = Some((kills, 0)));
+    // Clocks at the end of the first part and in the second one.
+    for (format, (before, after)) in FORMATS
+        .into_iter()
+        .flat_map(|f| [([100, 100], [200, 50]), ([150, 80], [90, 90])].map(|c| (f, c)))
+    {
+        let first_part = vec![
+            head(0),
+            vars(5, 3, |v| v.account = Some(1001)),
+            ecs(10, create(A, true, 7, 3, 3)),
+            refer(15, 3, A),
+            kills(40, 1),
+            ecs(before[0], destroy(A)),
+            mpi(before[1], vec![0; 4]),
+            next(3),
+        ];
+        let second_part = vec![
+            head(after[0]),
+            mpi(after[1], vec![0; 4]),
+            // Only the account is recorded again.
+            vars(after[1], 3, |v| v.account = Some(1001)),
+            end(300),
+        ];
+        let parts = [(0, first_part), (3, second_part)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run_parts(&parts, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let player = of(&players, first(3));
+        let vehicle = |ms| player.vehicle_at(Moment::Time(ms));
+        let value = |ms| player.statistic_at(Stat::Kills, Moment::Time(ms));
+        assert!(vehicle(45).unwrap().is_some());
+        assert_eq!(value(45).unwrap().value, 1);
+        for ms in [95, 100, 140, 250] {
+            assert!(!matches!(vehicle(ms), Ok(Some(_))), "{ms}");
+            assert_eq!(value(ms).unwrap_err(), HistoryGap::MissingPart, "{ms}");
+        }
     }
 }
 
@@ -1008,7 +1109,8 @@ fn a_statistic_stays_in_order_and_lookups_by_time_know_their_gaps() {
         assert_eq!(at(19), Err(HistoryGap::NotObserved));
         assert_eq!(at(20), Ok(1));
         assert_eq!(at(500), Err(HistoryGap::MissingPart));
-        assert_eq!(at(1020), Ok(1));
+        assert_eq!(at(1020), Err(HistoryGap::MissingPart));
+        assert_eq!(at(2015), Err(HistoryGap::MissingPart));
         let packet = |ms| {
             let mut history = player.history.iter();
             let entry = history.find(|e| e.time_ms() == Some(ms)).unwrap();

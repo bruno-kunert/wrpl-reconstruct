@@ -67,12 +67,26 @@ impl Moment {
         Ok(next.checked_sub(1).map(|i| &values[i]))
     }
 
-    /// Whether this is a time in a missing part.
+    /// Whether this is before a missing part and not also a time after it.
+    pub(crate) fn is_before(self, gap: &PartGap) -> bool {
+        match self {
+            Self::Packet(packet) => gap.next.is_none_or(|at| packet < at.stream_packet_index),
+            Self::Time(time) => {
+                gap.last_ms.is_some_and(|last| time <= last)
+                    && gap.lowest_ms.is_none_or(|next| time < next)
+            }
+        }
+    }
+
+    /// Whether this is a time in a missing part, or one that the packets on both
+    /// sides have.
     pub(crate) fn is_in_gap(self, gap: &PartGap) -> bool {
         let Self::Time(time) = self else {
             return false;
         };
-        gap.last_ms.is_none_or(|last| last < time) && gap.next_ms.is_none_or(|next| time < next)
+        let before = gap.last_ms.is_some_and(|last| time <= last);
+        let after = gap.lowest_ms.is_some_and(|next| next <= time);
+        before == after
     }
 }
 
