@@ -6,6 +6,7 @@
 //! time, place or direction. See `docs/combat.md` for the evidence.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use wrpl::aircraft::{Target, TargetMode};
 use wrpl::ecs::EntityId;
@@ -70,6 +71,10 @@ pub struct VehicleWeapons {
     /// When the entity left the recording.
     pub removed: Option<PacketProvenance>,
     ended: Option<PacketProvenance>,
+    /// The times over which the clock goes back.
+    regressed: Option<Range<u32>>,
+    /// The last missing part before the creation.
+    entered: Option<PartGap>,
     /// The first missing part since the creation.
     lost: Option<PartGap>,
     /// Turret angles, from the records that carry the motion of ground
@@ -101,12 +106,14 @@ impl VehicleWeapons {
     /// The latest turret state at a moment, however old it is
     /// ([`Observation::freshness`]). `None` once the vehicle is removed, a part is
     /// missing or the lists have ended ([`Weapons::ended`]), as a later state could
-    /// be omitted. By time, also `None` if a later state, the removal or the end is
-    /// in a packet without a clock.
+    /// be omitted. By time, also `None` if the clock goes back over it, or if a later
+    /// state, the removal or the end is in a packet without one.
     pub fn at(&self, at: Moment) -> Option<&Observation<TurretState>> {
-        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap));
+        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap))
+            || self.entered.is_some_and(|gap| at.is_in_gap(&gap));
         let mut last = [self.removed, self.ended].into_iter().flatten();
-        if is_lost || last.any(|last| at.includes(last).unwrap_or(true)) {
+        let is_ambiguous = at.is_ambiguous(self.regressed.as_ref());
+        if is_ambiguous || is_lost || last.any(|last| at.includes(last).unwrap_or(true)) {
             return None;
         }
         at.latest(&self.states, |state| Some(state.at)).ok()?
@@ -355,6 +362,8 @@ impl State {
             episode,
             removed: None,
             ended: None,
+            regressed: None,
+            entered: None,
             lost: None,
             states: Vec::new(),
             turrets: Vec::new(),
@@ -454,14 +463,21 @@ impl State {
         self.decode_errors += 1;
     }
 
-    pub(crate) fn finish(self, gaps: &[PartGap]) -> Weapons {
+    pub(crate) fn finish(self, gaps: &[PartGap], regressed: Option<&Range<u32>>) -> Weapons {
         let ended = self.ended;
         let vehicles = self.vehicles.into_values().map(|v| {
             let created = v.episode.first_packet;
             let after = |at: PacketProvenance| at.stream_packet_index <= created;
             let first = gaps.partition_point(|gap| gap.next.is_some_and(after));
+            let entered = first.checked_sub(1).map(|last| gaps[last]);
             let lost = gaps.get(first).copied();
-            VehicleWeapons { ended, lost, ..v }
+            VehicleWeapons {
+                ended,
+                regressed: regressed.cloned(),
+                entered,
+                lost,
+                ..v
+            }
         });
         Weapons {
             vehicles: vehicles.collect(),

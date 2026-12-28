@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "wrpl-reconstruct"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ruzstd",
  "wrpl",

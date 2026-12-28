@@ -15,14 +15,14 @@ Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A se
 Rust 1.89 or newer is required. The crate is [not on crates.io](docs/publishing.md). Install the CLI from GitHub:
 
 ```sh
-cargo install --locked --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.2.0
+cargo install --locked --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.2.1
 ```
 
 Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.2.0" }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.2.1" }
 ```
 
 Version 0.2.0 has breaking changes. See [migration from 0.1.0](CHANGELOG.md#migration-from-010).

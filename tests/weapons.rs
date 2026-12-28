@@ -533,3 +533,54 @@ fn a_seek_entry_attributes_nothing() {
     // It exists, but nothing says that it is a vehicle.
     assert_eq!(w.unresolved[&Issue::MissingUnitStorage], 1);
 }
+
+#[test]
+fn a_time_over_which_the_clock_goes_back_has_no_turrets() {
+    for format in FORMATS {
+        let slots = [Some(([5, 5], [0, 0]))];
+        let packets = vec![
+            ecs(100, create(A, true, 7, 0, 3)),
+            turrets(format, 200, 1, &slots),
+            turrets(format, 300, 2, &slots),
+            turrets(format, 210, 3, &slots),
+        ];
+        let of = |limit| {
+            let options = Options {
+                max_weapon_observations: limit,
+                ..options()
+            };
+            let report = run(&[recording(format, packets.clone())], options);
+            let v = &report.weapons.unwrap().vehicles[0];
+            [205, 210, 250, 300]
+                .map(Moment::Time)
+                .into_iter()
+                .chain([Moment::Packet(2)])
+                .map(|at| v.at(at).map(|s| s.at.stream_packet_index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(1000), [Some(2), None, None, Some(4), Some(2)]);
+        assert_eq!(of(1), [Some(2), None, None, None, Some(2)]);
+    }
+}
+
+#[test]
+fn a_vehicle_after_a_missing_part_has_no_turrets_at_a_time_of_both_sides() {
+    for format in FORMATS {
+        let slots = [Some(([5, 5], [0, 0]))];
+        let header = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let before = vec![header(0), ecs(100, create(B, true, 8, 0, 3)), next(3)];
+        let after = vec![
+            header(100),
+            ecs(100, create(A, false, 7, 0, 3)),
+            turrets(format, 100, 1, &slots),
+            end(200),
+        ];
+        let parts = [(0, before), (3, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run(&parts, options());
+        let vehicle = &report.weapons.as_ref().unwrap().vehicles[0];
+        let known = [Moment::Time(100), Moment::Time(101), Moment::Packet(5)];
+        let known = known.map(|at| vehicle.at(at).is_some());
+        assert_eq!(known, [false, true, true]);
+    }
+}

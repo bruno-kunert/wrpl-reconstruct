@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use wrpl::damage_model::{CompactPart, PartHp};
@@ -469,10 +470,17 @@ impl World {
         s
     }
 
-    pub(crate) fn finish(self, gaps: &[PartGap]) -> Output {
+    /// `regressed` are the times over which the clock goes back, and `entered_ms` is the
+    /// clock of a seek entry.
+    pub(crate) fn finish(
+        self,
+        gaps: &[PartGap],
+        regressed: Option<&Range<u32>>,
+        entered_ms: Option<u32>,
+    ) -> Output {
         Output {
             projectiles: self.projectiles.map(projectiles::State::finish),
-            mission: self.mission.map(|m| m.finish(gaps)),
+            mission: self.mission.map(|m| m.finish(gaps, entered_ms)),
             events: self.events,
             vehicles: self.vehicles.into_values().collect(),
             tracks: self
@@ -482,7 +490,7 @@ impl World {
                 .collect(),
             coverage: self.coverage,
             timeline: self.timeline.map(|t| t.finish()),
-            weapons: self.weapons.map(|w| w.finish(gaps)),
+            weapons: self.weapons.map(|w| w.finish(gaps, regressed)),
         }
     }
 

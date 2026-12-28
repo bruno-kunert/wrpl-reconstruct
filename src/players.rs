@@ -190,13 +190,16 @@ pub enum VehicleGap {
 pub enum HistoryGap {
     /// Nothing was recorded for this account up to the packet.
     NotObserved,
-    /// The timeline ended before the moment.
+    /// The timeline ended before the moment, or a limit left out the record with the
+    /// first values of the account ([`TimelineIssue::PlayerRecordOmitted`]).
     TimelineEnded,
-    /// The moment is in a missing part, or nothing about the value was recorded
-    /// since one. Also a time that packets on both sides of one have.
+    /// The moment is in a missing part or before a seek entry, or nothing about the
+    /// value was recorded since one. Also a time that packets on both sides of a missing
+    /// part have.
     MissingPart,
-    /// A packet without a clock can have changed the value before the time. A
-    /// lookup by packet has no such gap.
+    /// The packet clock does not tell, because it goes back over the time, or because a
+    /// packet without one can have changed the value before it. A lookup by packet has no
+    /// such gap.
     Untimed,
 }
 
@@ -237,6 +240,8 @@ pub struct Player<'a> {
     pub history: Vec<PlayerEntry<'a>>,
     statistics: BTreeMap<Stat, Vec<Observation<i32>>>,
     report: &'a Report,
+    /// The first packet that names the account.
+    first: Option<PacketProvenance>,
     /// Missing parts, as places in the gaps of the report, each with the packet
     /// after it that records the account again, if there is one.
     unconfirmed: Vec<(usize, Option<PacketProvenance>)>,
@@ -500,6 +505,17 @@ impl Combat<'_> {
             walk.cross(i, at);
         }
         let mut list: Vec<_> = walk.list.into_iter().map(|h| h.player).collect();
+        for player in &mut list {
+            // A first value of a statistic is no entry.
+            let entry = player.history.first().map(|e| e.source.at);
+            let values = player
+                .statistics
+                .values()
+                .filter_map(|values| values.first());
+            let all = entry.into_iter().chain(values.map(|value| value.at));
+            let first = all.min_by_key(|at| at.stream_packet_index);
+            player.first = player.since.or(first);
+        }
         list.sort_by_key(|p| p.id);
         for i in 1..list.len() {
             let (id, since) = (list[i].id, list[i].since);
@@ -567,8 +583,15 @@ impl<'a> Players<'a> {
     pub fn at(&self, slot: PlayerSlot, at: Moment) -> Result<&Player<'a>, HistoryGap> {
         known_at(self.report, at)?;
         let holders = self.of_slot(slot);
-        let last = at.latest(holders, |player| player.since)?;
-        let holder = last.ok_or(HistoryGap::NotObserved)?;
+        let last = at.latest(holders, |player| player.first)?;
+        let Some(holder) = last.filter(|player| player.first.is_some()) else {
+            return Err(match holders.first() {
+                // Nothing is known of the accounts before.
+                Some(first) if first.id.occupancy > 0 => HistoryGap::TimelineEnded,
+                Some(first) if first.is_record_omitted() => HistoryGap::TimelineEnded,
+                _ => not_observed(self.report, at),
+            });
+        };
         match holder.confirmed_at(at)? {
             true => Ok(holder),
             false => Err(HistoryGap::MissingPart),
@@ -610,6 +633,7 @@ impl<'a> Player<'a> {
             history: Vec::new(),
             statistics: BTreeMap::new(),
             report,
+            first: None,
             unconfirmed: Vec::new(),
         }
     }
@@ -635,6 +659,13 @@ impl<'a> Player<'a> {
             Some(None) => Ok(false),
             Some(Some(until)) => at.includes(until),
         }
+    }
+
+    /// Whether a limit left out the record, and the first values with it.
+    fn is_record_omitted(&self) -> bool {
+        let timeline = self.report.timeline.as_ref();
+        let omitted = TimelineIssue::PlayerRecordOmitted;
+        self.record.is_none() && timeline.is_some_and(|t| t.issues.contains_key(&omitted))
     }
 
     fn is_unconfirmed(&self) -> bool {
@@ -680,7 +711,10 @@ impl<'a> Player<'a> {
     pub fn statistic_at(&self, stat: Stat, at: Moment) -> Result<Observation<i32>, HistoryGap> {
         known_at(self.report, at)?;
         let last = at.latest(self.statistic(stat), |value| Some(value.at))?;
-        let value = *last.ok_or(HistoryGap::NotObserved)?;
+        let value = *last.ok_or_else(|| match self.is_record_omitted() {
+            true => HistoryGap::TimelineEnded,
+            false => not_observed(self.report, at),
+        })?;
         match self.crosses_gap(value.at, at) {
             true => Err(HistoryGap::MissingPart),
             false => Ok(value),
@@ -695,10 +729,24 @@ impl<'a> Player<'a> {
     }
 }
 
+/// Why nothing is known at a moment before the first record.
+fn not_observed(report: &Report, at: Moment) -> HistoryGap {
+    let is_whole = report.part_gaps.iter().all(|gap| at.is_before(gap));
+    match is_whole && !report.is_partial() {
+        true => HistoryGap::NotObserved,
+        false => HistoryGap::MissingPart,
+    }
+}
+
 /// Whether the timeline covers a moment.
 fn known_at(report: &Report, at: Moment) -> Result<(), HistoryGap> {
-    if matches!(at, Moment::Time(_)) && report.part_gaps.iter().any(|gap| at.is_in_gap(gap)) {
+    if let Moment::Time(time) = at
+        && (report.is_before_entry(time) || report.part_gaps.iter().any(|gap| at.is_in_gap(gap)))
+    {
         return Err(HistoryGap::MissingPart);
+    }
+    if at.is_ambiguous(report.regressed.as_ref()) {
+        return Err(HistoryGap::Untimed);
     }
     let ended = report.timeline.as_ref().and_then(|t| t.ended);
     // An end without a clock can be before any time.
@@ -889,7 +937,9 @@ impl<'a> Walk<'a> {
             if !known.player.is_unconfirmed() {
                 known.player.unconfirmed.push((gap, None));
             }
-            known.reference = Err(VehicleGap::MissingPart);
+            if known.reference != Err(VehicleGap::NoReference) {
+                known.reference = Err(VehicleGap::MissingPart);
+            }
             self.settle(player, at);
         }
     }

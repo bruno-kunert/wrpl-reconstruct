@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::PartGap;
@@ -48,6 +49,15 @@ impl Moment {
         }
     }
 
+    /// Whether the clock goes back over this time, so that it is before some packets and
+    /// also after them.
+    pub(crate) fn is_ambiguous(self, regressed: Option<&Range<u32>>) -> bool {
+        match self {
+            Self::Packet(_) => false,
+            Self::Time(time) => regressed.is_some_and(|times| times.contains(&time)),
+        }
+    }
+
     /// The last of some values in packet order up to this moment. A value without
     /// a packet (`of`) is from before the first one.
     pub(crate) fn latest<T>(
@@ -78,15 +88,16 @@ impl Moment {
         }
     }
 
-    /// Whether this is a time in a missing part, or one that the packets on both
-    /// sides have.
+    /// Whether this is a time in a missing part, or one from the lowest clock after it
+    /// up to the highest one before.
     pub(crate) fn is_in_gap(self, gap: &PartGap) -> bool {
         let Self::Time(time) = self else {
             return false;
         };
-        let before = gap.last_ms.is_some_and(|last| time <= last);
-        let after = gap.lowest_ms.is_some_and(|next| next <= time);
-        before == after
+        match gap.lowest_ms.is_some_and(|next| next <= time) {
+            true => gap.highest_ms.is_some_and(|highest| time <= highest),
+            false => gap.last_ms.is_none_or(|last| last < time),
+        }
     }
 }
 

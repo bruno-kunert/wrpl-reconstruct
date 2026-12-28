@@ -60,6 +60,8 @@ pub struct Mission {
     /// Records and variables that did not decode or have no known meaning.
     pub decode_errors: u64,
     gaps: Vec<PartGap>,
+    /// The clock of a seek entry.
+    entered_ms: Option<u32>,
     /// How many of the events and the end of the list have a clock in or after
     /// their packet.
     clocked: usize,
@@ -382,12 +384,14 @@ impl ZoneFlags {
 /// Why a state is not known at a [`Moment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissionGap {
-    /// Nothing was recorded about the subject so far.
+    /// Nothing was recorded about the subject so far, or since the last missing part or
+    /// the seek entry.
     NotObserved,
     /// The lists ended at their limit before ([`Mission::ended`]).
     Ended,
     /// The moment lies in a missing part, or the objective was defined before one.
-    /// Also a time that packets on both sides of one have.
+    /// Also a time that packets on both sides of one have, or that is before a seek
+    /// entry.
     MissingPart,
     /// Another definition took over the objective's index.
     Replaced,
@@ -530,6 +534,11 @@ impl Mission {
 
     /// The places of the events up to a moment, from the last missing part on.
     fn known(&self, at: Moment) -> Result<Range<usize>, MissionGap> {
+        if let (Moment::Time(ms), Some(entered)) = (at, self.entered_ms)
+            && ms < entered
+        {
+            return Err(MissionGap::MissingPart);
+        }
         let before = |packet: u64| {
             let events = &self.events;
             events.partition_point(|e| e.at.stream_packet_index < packet)
@@ -559,10 +568,7 @@ impl Mission {
                         || next.is_some_and(|next| before(next) < end)
                 }
             };
-            // A time can be on neither or on both sides.
-            if let Moment::Time(ms) = at
-                && gap.last_ms.is_some_and(|last| ms <= last) == resumed
-            {
+            if at.is_in_gap(gap) {
                 return Err(MissionGap::MissingPart);
             }
             if let (true, Some(next)) = (resumed, next) {
@@ -850,6 +856,7 @@ impl State {
                 ended: None,
                 decode_errors: 0,
                 gaps: Vec::new(),
+                entered_ms: None,
                 clocked: 0,
                 clocks: Vec::new(),
             },
@@ -1136,9 +1143,12 @@ impl State {
         }
     }
 
-    pub(crate) fn finish(self, gaps: &[PartGap]) -> Mission {
-        let gaps = gaps.to_vec();
-        Mission { gaps, ..self.out }
+    pub(crate) fn finish(self, gaps: &[PartGap], entered_ms: Option<u32>) -> Mission {
+        Mission {
+            gaps: gaps.to_vec(),
+            entered_ms,
+            ..self.out
+        }
     }
 }
 

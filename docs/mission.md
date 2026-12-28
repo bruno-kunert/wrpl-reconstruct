@@ -73,7 +73,7 @@ The game's own message with the result is not recorded. `Outcome` holds the reco
 ## Missing context
 
 - A state before the first record is `MissionGap::NotObserved`, and one after the end of the list `MissionGap::Ended`.
-- A time in a [missing part](reconstruction.md#missing-parts-in-the-middle) has no state. The first values after it have no `before`, and objectives get the next `occurrence`.
+- A time in a [missing part](reconstruction.md#missing-parts-in-the-middle) or before a seek entry has no state. The first values after it have no `before`, and objectives get the next `occurrence`.
 - If another definition takes over an index, the state of the old objective is `MissionGap::Replaced`.
 - `Mission::unresolved` counts values of objectives whose definition was not recorded yet.
 - Mission units are vehicles without an owner in `Report::vehicles`. No record joins one to an objective.

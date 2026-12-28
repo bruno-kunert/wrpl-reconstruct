@@ -2023,6 +2023,34 @@ fn a_cutoff_on_both_sides_of_a_missing_part_has_no_state() {
 }
 
 #[test]
+fn a_time_before_a_seek_entry_keeps_its_reason_across_a_missing_part() {
+    use wrpl_reconstruct::reconstruct_from_seek;
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    for format in [FORMAT_18C2D, FORMAT_18C37] {
+        // The clock goes back below the entry, and 5 ms is on both sides of the gap.
+        let parts = [
+            (0, vec![head(0), next(1)]),
+            (1, vec![head(1), next(3)]),
+            (2, vec![head(10), next(3)]),
+            (3, vec![head(5), next(7)]),
+            (7, vec![head(5), end(20)]),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
+        let options = Options {
+            summary_times_ms: vec![5, 15],
+            snapshot_times_ms: vec![5, 15],
+            ..Options::default()
+        };
+        let report = reconstruct_from_seek(&recording.unwrap(), 2, options).unwrap();
+        assert_eq!(report.part_gaps.len(), 1);
+        let reasons = [CutoffStatus::BeforeEntry, CutoffStatus::ClockRegression];
+        assert_eq!([0, 1].map(|i| report.summaries[i].status), reasons);
+        assert_eq!([0, 1].map(|i| report.snapshots[i].status), reasons);
+    }
+}
+
+#[test]
 fn a_cut_off_part_is_named_and_never_passes_as_complete() {
     for format in [FORMAT_18C2D, FORMAT_18C37] {
         let [p0, p1] = two_parts(format);
