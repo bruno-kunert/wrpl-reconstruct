@@ -106,9 +106,8 @@ impl VehicleWeapons {
     /// The latest turret state at a moment, however old it is
     /// ([`Observation::freshness`]). `None` once the vehicle is removed, a part is
     /// missing or the lists have ended ([`Weapons::ended`]), as a later state could
-    /// be omitted. By time, also `None` if the
-    /// clock goes back over it, or if a later state, the removal or the end is
-    /// in a packet without one.
+    /// be omitted. By time, also `None` if the clock goes back over it, or if a later
+    /// state, the removal or the end is in a packet without one.
     pub fn at(&self, at: Moment) -> Option<&Observation<TurretState>> {
         let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap))
             || self.entered.is_some_and(|gap| at.is_in_gap(&gap));

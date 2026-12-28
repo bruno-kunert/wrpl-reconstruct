@@ -5,7 +5,7 @@ use wrpl::mpi::id;
 use wrpl::recording::Recording;
 use wrpl::version::{FORMAT_18C2D, FORMAT_18C37};
 use wrpl::{Limits, PacketType, SERVER_PLAYER_NO};
-use wrpl_reconstruct::mission::MissionGap;
+use wrpl_reconstruct::mission::{MissionGap, Team};
 use wrpl_reconstruct::players::{
     AssignmentGap, Basis, HistoryGap, HitProjectile, Player, PlayerEvent, PlayerId, Players,
     Source, VehicleGap,
@@ -1454,5 +1454,103 @@ fn before_the_first_record_a_missing_part_or_seek_entry_is_the_reason() {
         let (none, lost) = (Some(HistoryGap::NotObserved), Some(HistoryGap::MissingPart));
         assert_eq!(of(&whole), [none, none, lost, None]);
         assert_eq!(of(&entered), [lost, lost, lost, None]);
+    }
+}
+
+/// The clocks of the packets before a first missing part, between two and after them.
+#[test]
+fn a_time_on_both_sides_of_any_missing_part_names_no_state() {
+    let cases: [[&[u32]; 3]; 5] = [
+        [&[100], &[50], &[100, 110]],
+        [&[100], &[50, 70], &[60, 100, 110]],
+        [&[100, 80], &[], &[100, 110]],
+        [&[100, 80], &[100], &[90, 100, 110]],
+        // The missing part can also have packets up to 100 ms, but not all.
+        [&[100, 80], &[], &[105, 110]],
+    ];
+    for (format, clocks) in FORMATS.into_iter().flat_map(|f| cases.map(|c| (f, c))) {
+        let options = Options {
+            max_mission_events: 1000,
+            snapshot_times_ms: vec![100, 110],
+            ..options()
+        };
+        let [before, between, after] = clocks.map(|clocks| {
+            let packets = clocks.iter().map(|&time| mpi(time, vec![0; 4]));
+            packets.collect::<Vec<_>>()
+        });
+        let state = |time, value: u8| {
+            let slots = [Some(([i16::from(value), 0], [0, 0]))];
+            let turrets = ground_state([0; 3], &slots, &[]);
+            let seq = u16::from(value);
+            let tickets = mission_vars(15, 1, &[(3, &[value, 0])]);
+            [
+                ecs(time, create(A, value == 1, 7, 3, 3)),
+                vars(time, 3, |v| {
+                    (v.account, v.owned) = (Some(1001), Some(A));
+                    v.kills_deaths = Some((value.into(), 0));
+                }),
+                mpi(
+                    time,
+                    ground_slots(format, id::GROUND_SYNC, seq, 0, 1, &turrets),
+                ),
+                mpi(time, tickets),
+            ]
+        };
+        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let first_part = [vec![head(0)], state(40, 1).into(), before, vec![next(3)]];
+        let second = [between, vec![next(7)]];
+        let (&last, earlier) = clocks[2].split_last().unwrap();
+        let back = earlier.len();
+        let mut third = after;
+        // Recorded again at the last clock but one.
+        third.splice(back.., state(earlier[back - 1], 2));
+        third.extend([mpi(last, vec![0; 4]), end(200)]);
+        let parts = [(0, first_part.concat()), (3, second.concat()), (7, third)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run_parts(&parts, options);
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let mission = report.mission.as_ref().unwrap();
+        let weapons = report.weapons.as_ref().unwrap();
+        let lives = &weapons.vehicles;
+        // The values of the first or the second state, by each kind of lookup.
+        let at = |at| {
+            let player = players.at(PlayerSlot(3), at);
+            let vehicle = player.and_then(|player| player.vehicle_at(at));
+            let kills = player.and_then(|player| player.statistic_at(Stat::Kills, at));
+            let tickets = mission.team_at(Team(1), at);
+            let live = lives.iter().position(|life| life.at(at).is_some());
+            let vehicle =
+                vehicle.map(|v| lives.iter().position(|l| l.episode == v.unwrap().episode));
+            (
+                live.map(|i| i + 1),
+                vehicle.map(|i| i.unwrap() + 1),
+                kills.map(|kills| kills.value),
+                tickets.map(|team| team.tickets.unwrap().value),
+            )
+        };
+        let known = |n: u8| {
+            let i = usize::from(n);
+            (Some(i), Ok(i), Ok(n.into()), Ok(n.into()))
+        };
+        let missing = HistoryGap::MissingPart;
+        let open = (
+            None,
+            Err(missing),
+            Err(missing),
+            Err(MissionGap::MissingPart),
+        );
+        assert_eq!(at(Moment::Time(100)), open, "{clocks:?}");
+        assert_eq!(at(Moment::Time(110)), known(2), "{clocks:?}");
+        // A packet names the state on its side.
+        let gap = |i: usize| report.part_gaps[i].next.unwrap().stream_packet_index;
+        assert_eq!(at(Moment::Packet(gap(0) - 1)), known(1));
+        let unseen = Err(MissionGap::NotObserved);
+        let between = (None, Err(missing), Err(missing), unseen);
+        assert_eq!(at(Moment::Packet(gap(1) - 1)), between);
+        let state = lives[1].states[0].at.stream_packet_index;
+        assert_eq!(at(Moment::Packet(state + 1)), known(2));
+        let snapshots = report.snapshots.iter();
+        assert!(snapshots.clone().all(|cutoff| cutoff.state.is_none()));
     }
 }

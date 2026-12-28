@@ -568,10 +568,7 @@ impl Mission {
                         || next.is_some_and(|next| before(next) < end)
                 }
             };
-            // A time can be on neither or on both sides.
-            if let Moment::Time(ms) = at
-                && gap.last_ms.is_some_and(|last| ms <= last) == resumed
-            {
+            if at.is_in_gap(gap) {
                 return Err(MissionGap::MissingPart);
             }
             if let (true, Some(next)) = (resumed, next) {

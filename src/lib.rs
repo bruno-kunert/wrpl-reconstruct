@@ -238,7 +238,9 @@ pub struct PartGap {
     pub last_ms: Option<u32>,
     /// The first packet clock after it. It can come later than [`Self::next`].
     pub next_ms: Option<u32>,
-    /// The lowest clock after it. The clock can go back.
+    /// The highest clock before it. The clock can go back.
+    pub(crate) highest_ms: Option<u32>,
+    /// The lowest clock after it.
     pub(crate) lowest_ms: Option<u32>,
 }
 
@@ -691,6 +693,7 @@ fn pass<S: PartSource>(
                         next: None,
                         last_ms: clock,
                         next_ms: None,
+                        highest_ms: clock.map(|_| highest),
                         lowest_ms: None,
                     });
                 }

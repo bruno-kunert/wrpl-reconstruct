@@ -94,9 +94,10 @@ impl Moment {
         let Self::Time(time) = self else {
             return false;
         };
-        let before = gap.last_ms.is_some_and(|last| time <= last);
-        let after = gap.lowest_ms.is_some_and(|next| next <= time);
-        before == after
+        match gap.lowest_ms.is_some_and(|next| next <= time) {
+            true => gap.highest_ms.is_some_and(|highest| time <= highest),
+            false => gap.last_ms.is_none_or(|last| last < time),
+        }
     }
 }
 
