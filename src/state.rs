@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::PartGap;
@@ -45,6 +46,15 @@ impl Moment {
         match self {
             Self::Packet(packet) => Ok(at.stream_packet_index <= packet),
             Self::Time(time) => replay_time(at).map(|ms| ms <= time).ok_or(Untimed),
+        }
+    }
+
+    /// Whether the clock goes back over this time, so that it is before some packets and
+    /// also after them.
+    pub(crate) fn is_ambiguous(self, regressed: Option<&Range<u32>>) -> bool {
+        match self {
+            Self::Packet(_) => false,
+            Self::Time(time) => regressed.is_some_and(|times| times.contains(&time)),
         }
     }
 

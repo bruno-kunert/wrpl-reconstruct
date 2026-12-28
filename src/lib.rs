@@ -69,6 +69,7 @@ pub use state::{
 };
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use wrpl::ecs::EntityId;
 use wrpl::recording::{
@@ -285,6 +286,8 @@ pub struct Report {
     /// Recorded motion by vehicle episode, sorted by episode. Empty unless
     /// [`Options::max_track_points`] is set.
     pub tracks: Vec<Track>,
+    /// The times over which the clock goes back.
+    regressed: Option<Range<u32>>,
     /// Gameplay timeline, if [`Options::max_timeline_events`] requested one.
     pub timeline: Option<timeline::Timeline>,
     /// Weapon observations, if [`Options::max_weapon_observations`] requested
@@ -373,6 +376,11 @@ impl Report {
         self.snapshots
             .iter()
             .find(|s| s.requested_ms == requested_ms)
+    }
+
+    /// Whether a time is before the seek entry, so that nothing was read of it.
+    pub(crate) fn is_before_entry(&self, time: u32) -> bool {
+        matches!(self.entry, Entry::Seek(seek) if seek.time_ms.is_some_and(|first| time < first))
     }
 
     /// The model, type and owner of one vehicle episode.
@@ -557,6 +565,9 @@ fn pass<S: PartSource>(
     place.part = Some(anchor.unwrap_or(0));
     let mut clock = None;
     let mut clock_regressed = false;
+    // The highest clock so far, and the times over which it goes back.
+    let mut highest = 0;
+    let mut regressed = None::<Range<u32>>;
     let mut terminated_part = false;
     let mut part_gaps = Vec::<PartGap>::new();
     // Between a missing part and the first clock after it.
@@ -600,6 +611,11 @@ fn pass<S: PartSource>(
                     if clock.is_some_and(|last| time < last) {
                         world.issue(Issue::ClockRegression, at);
                         clock_regressed = true;
+                    }
+                    highest = highest.max(time);
+                    if time < highest {
+                        let from = regressed.map_or(time, |times| times.start.min(time));
+                        regressed = Some(from..highest);
                     }
                     while !clock_regressed && cutoffs.peek().is_some_and(|&(t, _)| t < time) {
                         if let Some(cutoff) = cutoffs.next() {
@@ -721,7 +737,8 @@ fn pass<S: PartSource>(
         lowest = lowest.into_iter().chain(gap.lowest_ms).min();
         gap.lowest_ms = lowest;
     }
-    let output = world.finish(&part_gaps);
+    let entered_ms = entry.and_then(|entry| entry.time_ms);
+    let output = world.finish(&part_gaps, regressed.as_ref(), entered_ms);
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),
         recorder: u16::try_from(recording.identity().player_no)
@@ -740,6 +757,7 @@ fn pass<S: PartSource>(
         events: output.events,
         vehicles: output.vehicles,
         tracks: output.tracks,
+        regressed,
         timeline: output.timeline,
         weapons: output.weapons,
         projectiles: output.projectiles,
