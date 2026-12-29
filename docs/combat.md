@@ -6,6 +6,8 @@ What `Report::weapons`, `Report::projectiles` and `Report::combat` hold, and wha
 let options = Options {
     max_timeline_events: 1_000_000,
     max_weapon_observations: 10_000_000,
+    // Turret angles are most observations of ships and not necessary here.
+    weapon_records: WeaponRecords { firings: true, ..WeaponRecords::NONE },
     max_projectile_samples: 2_000_000,
     ..Options::default()
 };
@@ -23,6 +25,8 @@ for vehicle in combat.vehicles() {
 
 ## Weapon observations
 
+`Options::weapon_records` selects turret angles, firing, views and sensor targets. All are on by default. What is not selected neither counts against the limit nor needs memory.
+
 | Observation | Recorded in | Notes |
 |---|---|---|
 | `TurretState` | ground and ship motion records | Current and commanded angles of each turret slot |
@@ -37,7 +41,20 @@ for vehicle in combat.vehicles() {
 
 Angles are relative to the mount of the slot. For slot 0 of tanks the mount is the hull of the same record, so `TurretAngles::direction` gives a world direction. Other slots can be mounted on another turret, and the recording does not say on which. Names of slots and muzzle positions are not recorded.
 
-**Camera and aim.** `View` is no input event, no direction of a barrel and no target. Some vehicles of players and all client recordings have none.
+**Camera and aim.** `View` holds what the client of the controlling player sent and the server passed on. It is no input event, no direction of a barrel, no target and no record of what the player saw.
+
+- `Report::view_at` gives the latest record of a vehicle at a packet or time, and [`Player::view_at`](player-history.md) that of the player's vehicle. `Observation::freshness` tells its age. Without one, `ViewGap` gives the reason.
+- `View::aim` is the direction that the client sends for the gun. For tanks that fire through a sight, it is a median 0.04° from the velocity of the bullet. It was not compared for ships and aircraft.
+- Client recordings have none. In server recordings, none of the 1,735 vehicles of bots that were alive for over 30 s has any.
+
+| Value | Step | Interval, median (90th, 99th percentile) |
+|---|---|---|
+| Aim | 0.088° azimuth, 0.044° elevation | Tanks and ships 123 ms (143, 166), aircraft 102 ms (123, 144) |
+| Camera | Up to 0.9°, place 1.5 cm | In the same record |
+| Turret, current | 1.42°, cut towards zero | 41 ms (42, 61) |
+| Turret, commanded | 0.0055° | In the same record |
+
+A movement between two records is not recorded, and neither is the delay between the screen of the player and the server.
 
 **Targets.** Most tracks name no object. The position belongs to the time of the measurement, which can be minutes old. A track does not show whom a player aims at.
 
@@ -85,6 +102,24 @@ A launch link holds only because nothing else fits, so it needs every record tha
 | Hits of a projectile | `Combat::hits_incomplete` tells whether there can be more |
 
 In a recording with a missing part, every launch link is `Launch::Incomplete`, wherever the part is. The time between a message and its creation has no known limit, so none is assumed.
+
+## The flight of a hit
+
+`HitDetail::flight` and `ClientHitDetail::flight` hold what a hit message says about its projectile. The [WRPL specification](https://github.com/bruno-kunert/wrpl/blob/v0.2.2/docs/format/damage.md) describes the fields. The checks used 63,246 hits.
+
+| Quantity | Field | Confidence |
+|---|---|---|
+| Direct hit or explosion | `is_explosion` | Confirmed |
+| Straight distance from the launch, m | `distance_from_launch` | Confirmed. For explosions of rounds with a recorded bullet it equals the distance from the start of the bullet to the explosion. For direct hits by rounds of tanks it ends a median 1.8 m horizontally from the centre of the vehicle that was hit. For projectile entities it begins up to 11 m before `Projectile::created` |
+| Speed at the hit, m/s | `speed` | Supported. Compared with recorded speeds of missiles only |
+| Direction of the flight, world axes | `direction` | Supported. In direct hits it can include a part of the victim's motion, a median 6° on aircraft |
+| Start of a gun's round: horizontal and vertical speed, altitude | `start` | Confirmed for tanks and ships by 21,916 rounds with a recorded bullet |
+| Place of the projectile | `HitDetail::position` | The explosion. For a direct hit the last simulated place before it, up to 0.2 s of flight short of the impact |
+
+- **Not established:** the exact place and velocity of an impact, and the shot that a hit came from.
+- **Not recorded:** the length of the flight path. The message has a field that the game calls `travelDistance`. It is counted in nominal simulation steps and can be shorter than the straight line, so it is not in this API.
+- `distance_from_launch` is not the distance between the vehicles. Both move, and the launch of indirect fire is kilometres away from the vehicle that the message names.
+- `start` is `None` if an entity with the number of the projectile was created before the hit, because the message does not hold the launch of every projectile entity. `Projectile::created` does. It is also `None` where such an entity could be unknown: after a missing part, after a seek entry or if entity packets do not decode.
 
 ## Counts
 

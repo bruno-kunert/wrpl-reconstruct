@@ -29,6 +29,7 @@ Orange marks reconstructed values. These come from comparing or joining records.
 | `Player (vehicle)` | The owner claim of the vehicle that the entry names. For awards, statistics and chat, the vehicle established at that entry. |
 | `spawned in` | A respawn message for a vehicle that its owner's current or next reference names |
 | `has vehicle`, `changed vehicle` | A player reference with a matching owner claim |
+| `is marked as a bot by the game` | The [bot flag](player-history.md#bot-flag) of the slot at that time. It can change |
 | `hit` | A hit context. `exact HP` comes from the client's copy of the same hit, `HP grades` from the hit context. |
 | `received kill credit for` | The credited slot of the Kill message. It does not say who dealt the damage. |
 | `recorded offender vehicle` | The vehicle name of a message whose offender unit does not resolve |

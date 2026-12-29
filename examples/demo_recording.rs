@@ -140,6 +140,14 @@ pub fn parts() -> Vec<Vec<u8>> {
         ),
         (Mpi, Some(1_100), roster([ada, bjorn, chen, dana])),
         (Mpi, Some(1_200), status(truck, 0)),
+        // Bjorn joins. Until then the game marks the slot as a bot.
+        (Mpi, Some(3_000), {
+            let flags = Some(1 << 27 | 1 << 6);
+            players(&[PlayerVars {
+                flags,
+                ..PlayerVars::new(1)
+            }])
+        }),
         // A neutral zone on Ada's course, and the phase of the match.
         (
             Mpi,
@@ -170,6 +178,24 @@ pub fn parts() -> Vec<Vec<u8>> {
         Hp::Damaged(Some(0xF000), Some(9)),
         Hp::Damaged(Some(0xA000), Some(0)),
     ];
+    // A round of Ada's gun, and the missile below. Only a round has a start.
+    let round = Flown {
+        explosion: false,
+        direction: [0.8, 0.0, 0.6],
+        speed: 610.0,
+        travel: 742.0,
+        shot: 731.0,
+        start: [940.0, 4.0, 1201.5],
+    };
+    let burst = Flown {
+        explosion: true,
+        direction: [0.6, 0.0, -0.8],
+        speed: 840.0,
+        travel: 2_310.0,
+        shot: 2_260.0,
+        start: [2_000.0, 0.0, 1200.0],
+    };
+    let shell = hit_flown(chen, 1, 45.0, (700, 0), &hit_parts, round);
     let mut scores = [Score::default(); 4];
     let mut total = |slot: u16, add: [i32; 5]| {
         let total = &mut scores[usize::from(slot)];
@@ -183,8 +209,8 @@ pub fn parts() -> Vec<Vec<u8>> {
         (Chat, Some(8_000), chat(b"Dana", b"good luck")),
         (Mpi, Some(20_000), compact(16, chen, 0, &healthy)),
         // One hit in two identical copies, then a health snapshot.
-        (Mpi, Some(45_000), hit(chen, 1, 1, 45.0, 700, &hit_parts)),
-        (Mpi, Some(45_000), hit(chen, 1, 1, 45.0, 700, &hit_parts)),
+        (Mpi, Some(45_000), shell.clone()),
+        (Mpi, Some(45_000), shell),
         (Ecs, Some(45_000), part_killed(chen, 2, 12, 0)),
         (Mpi, Some(45_000), damage_from(0, 3, 1, b"fighter")),
         (Mpi, Some(45_100), compact(16, chen, 0, &damaged)),
@@ -233,7 +259,7 @@ pub fn parts() -> Vec<Vec<u8>> {
         (
             Mpi,
             Some(205_000),
-            hit_with(ada, 4, 4, 205.0, (missile.0, 9), &[Hp::Zero]),
+            hit_flown(ada, 4, 205.0, (missile.0, 9), &[Hp::Zero], burst),
         ),
         (Ecs, Some(205_000), explosion(ada, missile, target)),
         (Ecs, Some(205_020), destroy(missile)),
@@ -260,10 +286,19 @@ pub fn parts() -> Vec<Vec<u8>> {
         };
         packets.push((Mpi, Some(ms), projectile_sync(&[shot])));
     }
-    for f in flights {
+    for f in &flights {
         for ms in (f.from_ms..=f.to_ms).step_by(1_000) {
             let sample = aircraft_at(format, f.index, f.position(ms));
             packets.push((AircraftSmall, Some(ms), sample));
+        }
+    }
+    // The clients of Ada and Chen send their aim, forward on the course. Bots have none.
+    for (unit, f) in [(ada, &flights[0]), (chen, &flights[2])] {
+        for ms in (f.from_ms..f.to_ms).step_by(125) {
+            let [from, to] = [f.position(ms), f.position(ms + 1)];
+            let (x, z) = (to[0] - from[0], to[2] - from[2]);
+            let length = x.hypot(z);
+            packets.push((Mpi, Some(ms), view(unit, [x / length, 0.0, z / length])));
         }
     }
 
@@ -284,7 +319,7 @@ pub fn parts() -> Vec<Vec<u8>> {
             ("captureZone", captures),
         ]
     });
-    let accounts = ["1001", "1002", "1003", "1004"];
+    let accounts = ["90001001", "90001002", "90001003", "90001004"];
     let rows: Vec<(&str, &[(&str, i32)])> = accounts
         .into_iter()
         .zip(results.iter().map(|r| &r[..]))
@@ -326,8 +361,10 @@ fn roster(vehicles: [EntityId; 4]) -> Vec<u8> {
     let vars = (0u16..).zip(NAMES).zip(vehicles);
     let vars: Vec<_> = vars
         .map(|((slot, name), vehicle)| PlayerVars {
-            account: Some(1001 + i64::from(slot)),
+            account: Some(90_001_001 + i64::from(slot)),
             name,
+            // Bit 7 is the bot flag. Dana is one all the time.
+            flags: Some(u32::from(slot % 2 == 1) << 7),
             team: Some(1 + slot as u8 / 2),
             owned: Some(vehicle),
             ..Score::default().vars(slot)

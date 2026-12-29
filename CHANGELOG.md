@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- [States at any time](docs/reconstruction.md#states-at-any-time) after one pass: `Options::max_world_changes`, `Report::world_at`, `Report::vehicle_at`, and `Report::resolve` for one packet that all lookups share.
+- [Structured export](docs/export.md) as JSON Lines and CSV with a manifest: the feature `export` with the module `export` and the binary `wrpl-export`. Without the feature there is no new dependency.
+- `Options::max_retained_bytes`, a limit that all lists share, and `Report::retained`.
+- `Options::weapon_records` selects turret angles, firing, views and sensor targets.
+- The game's [bot flag](docs/player-history.md#bot-flag) over time: `Player::bot_flag`, `Player::bot_flag_at`, `GameplayKind::BotFlag` and `PlayerEvent::BotFlag`.
+- Camera and aim at a packet or time: `Report::view_at` and `Player::view_at`, with the reason if there is none.
+- [The flight of a hit](docs/combat.md#the-flight-of-a-hit): direction, speed, distance from the launch and the start of a gun's round in `HitDetail::flight` and `ClientHitDetail::flight`.
+- Examples `playback`, `players_at` and `read_export.py`.
+
+### Changed
+
+- All lists of a report together end at 1 GiB by default. None of the 127 [recordings](docs/validation.md#recordings) reaches it, but a higher limit for one list no longer suffices for more. Raise `max_retained_bytes` too. `wrpl-export` has `--retain-mib` for it, the CLI no option.
+- The parser is now WRPL 0.2.2, which only corrects descriptions. A crate that also depends on it directly needs the same `rev`.
+- The CLI prints `BotFlag` entries with `--timeline` and `--player` and counts them with `--gameplay`. The HTML report shows them too. They count against `max_timeline_events`.
+
+### Corrected
+
+- `HitDetail::position` and `ClientHitDetail::position` were described as the impact. They hold the place of an explosion or, for a direct hit, the last simulated place of the projectile before it. The values are the same.
+
+### Migration from 0.2.1
+
+| 0.2.1 | 0.3.0 |
+|---|---|
+| Exhaustive `match` on `HistoryGap` | Add a wildcard arm. It has the new value `Replaced` and is `non_exhaustive` |
+| `Options` literal with all fields | End it with `..Options::default()` |
+| Lists above 1 GiB | Set `max_retained_bytes` |
+
 ## 0.2.1
 
 ### Fixed

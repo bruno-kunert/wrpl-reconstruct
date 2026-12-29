@@ -5,7 +5,8 @@ What `Combat::players` assigns to a player, and with what evidence. Numbers refe
 ```rust
 let options = Options {
     max_timeline_events: 1_000_000,       // required
-    max_weapon_observations: 10_000_000,  // firing
+    max_weapon_observations: 10_000_000,  // firing, camera and aim
+    weapon_records: WeaponRecords { firings: true, views: true, ..WeaponRecords::NONE },
     max_projectile_samples: 2_000_000,    // projectiles
     ..Options::default()
 };
@@ -19,7 +20,7 @@ for player in players.of_slot(PlayerSlot(2)) {
 }
 ```
 
-[`player_timeline`](../examples/player_timeline.rs) is a complete example.
+[`player_timeline`](../examples/player_timeline.rs) prints a history and [`players_at`](../examples/players_at.rs) every player at one time.
 
 | Question | Call |
 |---|---|
@@ -27,6 +28,8 @@ for player in players.of_slot(PlayerSlot(2)) {
 | Everything about a player in packet order | `Player::history` |
 | Vehicles in turn, and the one at a packet or time | `Player::vehicles`, `vehicle_at` |
 | A statistic over time, with its packets | `Player::statistic`, `statistic_at` |
+| Whether the game marks the player as a bot, over time | `Player::bot_flag`, `bot_flag_at` |
+| Camera and aim of the player's vehicle at a packet or time | `Player::view_at` |
 | Final results | `Players::results` |
 | What the histories can lack | `Players::sources` |
 | Records that lead to no player | `Players::unassigned` |
@@ -42,13 +45,23 @@ for player in players.of_slot(PlayerSlot(2)) {
 - An owner claim says whose vehicle it is. It does not prove who aimed or fired.
 - After a [missing part](reconstruction.md#missing-parts-in-the-middle), entries of an account that was not recorded again are marked with `PlayerEntry::unconfirmed`. `Player::statistic` leaves their values out.
 
+## Bot flag
+
+The game marks each slot as a bot or not. `Player::bot_flag_at` gives that mark at a packet or time. It is a recorded state of a moment, not a classification of the account:
+
+- 125 accounts with a positive ID begin with the flag and lose it up to 166 s later, in the packet that marks the player as joined. Ask for the time of interest.
+- A flag that is not set does not say that a client is connected.
+- An error is not `false`. Players without a recorded player object have no flag, and `HistoryGap::Replaced` says that another account had the slot by then.
+
+Nothing is derived from names, movement or statistics.
+
 ## Kinds of evidence
 
 | `Basis` | Meaning | Examples |
 |---|---|---|
 | `Action` | A message that the player's vehicle did something. Not proof of an input | respawn, firing, launch |
 | `Report` | A message about something that happened or was credited | hit, kill message, award |
-| `State` | A recorded state | first vehicle state |
+| `State` | A recorded state | first vehicle state, bot flag |
 | `Transition` | Two states, or a reference and a claim | vehicle established, death |
 | `Statistic` | A counter changed | score, deaths, captures |
 

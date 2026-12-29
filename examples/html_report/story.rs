@@ -605,6 +605,13 @@ impl<'a> Story<'a> {
                 let what = text(format!("Slot {} {verb} ", slot.0));
                 ("Identity", vec![what, Segment::Who(Some(holder), None)])
             }
+            GameplayKind::BotFlag { slot, is_bot } => {
+                let what = match is_bot {
+                    true => " is marked as a bot by the game",
+                    false => " is not marked as a bot by the game",
+                };
+                ("Identity", vec![self.player_only(slot.0), text(what)])
+            }
             _ => ("Vehicle state", vec![text("Another kind of entry")]),
         }
     }
@@ -1097,6 +1104,10 @@ impl<'a> Story<'a> {
                 value("Slot", slot.0.to_string()),
                 value("Another account before", replaced.to_string()),
             ],
+            GameplayKind::BotFlag { slot, is_bot } => vec![
+                value("Slot", slot.0.to_string()),
+                value("Bot flag", is_bot.to_string()),
+            ],
             _ => Vec::new(),
         }
     }
@@ -1416,6 +1427,7 @@ pub fn kind_name(kind: &GameplayKind) -> &'static str {
         GameplayKind::StatChanged { .. } => "Statistic changed",
         GameplayKind::Chat(_) => "Chat",
         GameplayKind::PlayerIdentified { .. } => "Player identified",
+        GameplayKind::BotFlag { .. } => "Bot flag",
         _ => "Other",
     }
 }

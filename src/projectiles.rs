@@ -14,7 +14,8 @@ use wrpl::recording::PacketProvenance;
 use wrpl::spatial::Euler;
 use wrpl::weapon::WeaponKey;
 
-use crate::combat::OmittedLaunches;
+use crate::budget::{Budget, map_entry};
+use crate::combat::{JOINED_BYTES, OmittedLaunches};
 use crate::state::{EntityGap, Episode, Observation, replay_time};
 
 /// Projectiles of a recording. Both lists are in packet order.
@@ -269,37 +270,57 @@ pub(crate) struct State {
     live: BTreeMap<EntityId, usize>,
     used: usize,
     limit: usize,
+    budget: Budget,
 }
 
+/// What a projectile takes besides its place in the list: places by ID, and in the
+/// joins its creation, its removal, its launcher and its launch message.
+const PROJECTILE_BYTES: usize =
+    map_entry::<EntityId, Vec<usize>>() + 4 * size_of::<usize>() + 3 * JOINED_BYTES;
+
 impl State {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize, budget: Budget) -> Self {
         Self {
             limit,
+            budget,
             ..Self::default()
         }
     }
 
-    /// Counts one retained value against the limit.
-    fn admit(&mut self, at: PacketProvenance) -> bool {
-        let fits = self.used < self.limit;
-        if fits {
+    /// Lets `add` append one value, if it fits the limit and the budget. After the
+    /// first that does not fit, none does.
+    fn keep(
+        &mut self,
+        at: PacketProvenance,
+        add: impl FnOnce(&mut Projectiles, &Budget) -> bool,
+    ) -> bool {
+        let fits = self.out.ended.is_none() && self.used < self.limit;
+        let is_kept = fits && add(&mut self.out, &self.budget);
+        if is_kept {
             self.used += 1;
         } else {
             self.out.omitted += 1;
             self.out.ended.get_or_insert(at);
         }
-        fits
+        is_kept
     }
 
-    /// Like [`Self::admit`] for an observation of an entity. Returns the place of
-    /// its live projectile, if it has one.
-    fn admit_of(&mut self, entity: EntityId, at: PacketProvenance) -> Option<Option<usize>> {
-        let place = self.live.get(&entity).copied();
-        let fits = self.admit(at);
-        if let (false, Some(i)) = (fits, place) {
-            self.out.list[i].omitted += 1;
+    /// Like [`Self::keep`] for an observation of a live projectile.
+    fn keep_of(
+        &mut self,
+        place: usize,
+        at: PacketProvenance,
+        add: impl FnOnce(&mut Projectile, &Budget) -> bool,
+    ) {
+        if !self.keep(at, |out, budget| add(&mut out.list[place], budget)) {
+            self.out.list[place].omitted += 1;
         }
-        fits.then_some(place)
+    }
+
+    fn unattached(&mut self, unattached: UnattachedProjectile) {
+        self.keep(unattached.at, |out, budget| {
+            budget.push(&mut out.unattached, unattached, 0)
+        });
     }
 
     pub(crate) fn create(&mut self, projectile: Projectile) {
@@ -307,13 +328,16 @@ impl State {
         if self.live.contains_key(&entity) {
             // A second descriptor of one entity never replaces the first.
             self.unused(projectile.created.seconds, projectile.created.at);
-        } else if self.admit(projectile.created.at) {
-            let place = self.out.list.len();
+            return;
+        }
+        let place = self.out.list.len();
+        let ProjectileCreation { at, seconds, .. } = projectile.created;
+        if self.keep(at, |out, budget| {
+            budget.push(&mut out.list, projectile, PROJECTILE_BYTES)
+        }) {
             self.live.insert(entity, place);
             self.out.by_entity.entry(entity).or_default().push(place);
-            self.out.list.push(projectile);
         } else {
-            let ProjectileCreation { at, seconds, .. } = projectile.created;
             OmittedLaunches::add(&mut self.out.omitted_launches, seconds, at);
         }
     }
@@ -336,58 +360,51 @@ impl State {
     }
 
     pub(crate) fn camera(&mut self, entity: EntityId, turret: CameraTurret, at: PacketProvenance) {
-        if self.live.contains_key(&entity)
-            && let Some(Some(i)) = self.admit_of(entity, at)
-        {
+        if let Some(&i) = self.live.get(&entity) {
             let named = Observation::observed(turret, at);
-            self.out.list[i].camera_turrets.push(named);
+            self.keep_of(i, at, |p, budget| {
+                budget.push(&mut p.camera_turrets, named, 0)
+            });
         }
     }
 
     pub(crate) fn sample(&mut self, record: &Record<'_>, at: PacketProvenance) {
         let (entity, position) = (EntityId(record.entity), record.position.meters());
-        let Some(place) = self.admit_of(entity, at) else {
-            return;
-        };
-        let Some(i) = place else {
-            self.out.unattached.push(UnattachedProjectile {
+        let Some(&i) = self.live.get(&entity) else {
+            return self.unattached(UnattachedProjectile {
                 at,
                 entity,
                 position,
                 explosion: false,
             });
-            return;
         };
-        let motion = record.state.as_ref().map(motion);
-        self.out.list[i].samples.push(ProjectileSample {
-            at,
-            position,
-            motion,
+        self.keep_of(i, at, |p, budget| {
+            let sample = ProjectileSample {
+                at,
+                position,
+                motion: record.state.as_ref().map(motion),
+            };
+            budget.push(&mut p.samples, sample, 0)
         });
     }
 
     pub(crate) fn explode(&mut self, message: &Message5EF9D823<'_>, at: PacketProvenance) {
         let entity = message.entity_1c;
-        if let Some(&i) = self.live.get(&entity) {
-            self.out.list[i].exploded = true;
-        }
-        let Some(place) = self.admit_of(entity, at) else {
-            return;
-        };
         let (words, _) = message.bytes_20.as_chunks();
         let position = std::array::from_fn(|i| f32::from_le_bytes(words[i]));
-        match place {
-            Some(i) => {
-                let explosion = ProjectileExplosion { at, position };
-                self.out.list[i].explosions.push(explosion);
-            }
-            None => self.out.unattached.push(UnattachedProjectile {
+        let Some(&i) = self.live.get(&entity) else {
+            return self.unattached(UnattachedProjectile {
                 at,
                 entity,
                 position,
                 explosion: true,
-            }),
-        }
+            });
+        };
+        self.out.list[i].exploded = true;
+        self.keep_of(i, at, |p, budget| {
+            let explosion = ProjectileExplosion { at, position };
+            budget.push(&mut p.explosions, explosion, JOINED_BYTES)
+        });
     }
 
     pub(crate) fn error(&mut self) {

@@ -15,7 +15,7 @@ use crate::mission::{
 use crate::projectiles::{self, ProjectileClass};
 use crate::stats::Stat;
 use crate::timeline::{self, GameplayKind, TimelineIssue, TimelineState};
-use crate::weapons::{self, Firing, Trigger, View, WeaponNumber, WeaponPosition};
+use crate::weapons::{self, Firing, Trigger, View, WeaponNumber, WeaponPosition, WeaponRecords};
 use crate::world::{World, part_change};
 use crate::{
     AircraftState, GroundSource, GroundState, Issue, Metric, Motion, PlayerSlot, Provenance,
@@ -28,6 +28,7 @@ mod var {
     pub(super) const UNIT_STATE: u16 = 22;
     /// Category 14.
     pub(super) const PLAYER_UID: u16 = 2;
+    pub(super) const PUBLIC_FLAGS: u16 = 7;
     pub(super) const TEAM: u16 = 9;
     pub(super) const OWNED_UNIT_REF: u16 = 34;
     pub(super) const ROUND_SCORE: u16 = 38;
@@ -159,7 +160,7 @@ impl Decoder {
                         if world.timeline_enabled() {
                             apply_ecs_message(self.format, class, &message, at, world);
                         }
-                        if world.weapons.is_some() {
+                        if world.weapons.as_ref().is_some_and(|w| w.records.firings) {
                             apply_bullet_or_launch(self.format, class, &message, at, world);
                         }
                         if let Some(projectiles) = &mut world.projectiles {
@@ -254,7 +255,9 @@ impl Decoder {
         if world.timeline_enabled() && is_gameplay(&envelope) {
             return self.apply_gameplay(&envelope, bytes, at, world);
         }
-        if world.weapons.is_some() && is_weapon_message(&envelope) {
+        if let Some(w) = &world.weapons
+            && is_weapon_message(&envelope, w.records)
+        {
             apply_weapon_message(self.format, &envelope, at, world);
             return Ok(());
         }
@@ -355,7 +358,7 @@ impl Decoder {
                 };
                 let (detail, parts) = match h.data() {
                     Some(Ok(data)) => {
-                        let (detail, parts) = client_hit_detail(&data);
+                        let (detail, parts) = client_hit_detail(&data, world);
                         (Some(detail), parts)
                     }
                     _ => {
@@ -777,6 +780,7 @@ fn apply_player_vars(
 ) {
     for id in [
         var::PLAYER_UID,
+        var::PUBLIC_FLAGS,
         var::TEAM,
         var::ROUND_SCORE,
         var::PLAYER_STAT,
@@ -787,6 +791,9 @@ fn apply_player_vars(
         match reflection::object_var_for_format(format, 14, id).and_then(|d| d.read(bits)) {
             Some(VarValue::PlayerUid(uid)) => {
                 timeline.identity(slot, uid.account_id, uid.name(), at);
+            }
+            Some(VarValue::PlayerPublicFlags(flags)) => {
+                timeline.bot_flag(slot, flags.is_bot(), at);
             }
             Some(VarValue::U8(team)) => timeline.team(slot, team),
             Some(VarValue::RoundScore { score, .. }) => {
@@ -854,12 +861,13 @@ fn apply_ecs_message(
 }
 
 /// Category 0 and 1 messages of [`weapons`].
-fn is_weapon_message(envelope: &mpi::Envelope<'_>) -> bool {
+fn is_weapon_message(envelope: &mpi::Envelope<'_>, records: WeaponRecords) -> bool {
     matches!(envelope.object.category(), 0 | 1)
-        && matches!(
-            envelope.message,
-            id::F0CC | id::UNIT_SINGLE_SHOT | id::WEAPON_GROUP_ON | id::WEAPON_GROUP_OFF
-        )
+        && match envelope.message {
+            id::F0CC => records.views,
+            id::UNIT_SINGLE_SHOT | id::WEAPON_GROUP_ON | id::WEAPON_GROUP_OFF => records.firings,
+            _ => false,
+        }
 }
 
 fn apply_weapon_message(
@@ -964,7 +972,7 @@ fn apply_targets(
     at: PacketProvenance,
     world: &mut World,
 ) {
-    if world.weapons.is_none() || targets.count == 0 {
+    if !world.weapons.as_ref().is_some_and(|w| w.records.targets) || targets.count == 0 {
         return;
     }
     let vehicle = world.unit_episode(index);
@@ -1084,6 +1092,21 @@ fn notice(world: &World, d: &mpi::Damage<'_>) -> timeline::DamageNotice {
     }
 }
 
+fn round_start(
+    number: u32,
+    [horizontal_speed, vertical_speed]: [f32; 2],
+    altitude: Option<f32>,
+    world: &World,
+) -> Option<timeline::RoundStart> {
+    // Streams before version 9 have no altitude, and the speed at the hit in this place.
+    let altitude = altitude?;
+    world.is_round(number).then_some(timeline::RoundStart {
+        horizontal_speed,
+        vertical_speed,
+        altitude,
+    })
+}
+
 fn hit_detail(
     data: &wrpl::hit_context::HitContextData<'_>,
     world: &mut World,
@@ -1114,6 +1137,18 @@ fn hit_detail(
         props: data.props_id_raw,
         weapon: WeaponPosition(data.weapon_index),
         position: data.pos,
+        flight: timeline::HitFlight {
+            is_explosion: data.just_explosion,
+            direction: data.dir,
+            speed: data.speed,
+            distance_from_launch: data.shot_distance,
+            start: round_start(
+                data.projectile_uid,
+                data.start_vel,
+                data.start_altitude,
+                world,
+            ),
+        },
         part_count: data.part_count(),
         parts_reduced,
         parts_zeroed,
@@ -1123,6 +1158,7 @@ fn hit_detail(
 
 fn client_hit_detail(
     data: &wrpl::hit_context::ClientHitContextData<'_>,
+    world: &World,
 ) -> (timeline::ClientHitDetail, Vec<timeline::PartChange>) {
     let (mut parts_reduced, mut parts_zeroed) = (0, 0);
     let mut reduced = Vec::new();
@@ -1141,6 +1177,18 @@ fn client_hit_detail(
         mission_seconds: data.time,
         projectile_uid: data.projectile_uid,
         position: data.pos,
+        flight: timeline::HitFlight {
+            is_explosion: data.just_explosion,
+            direction: data.dir,
+            speed: data.speed,
+            distance_from_launch: data.shot_distance,
+            start: round_start(
+                data.projectile_uid,
+                data.start_vel,
+                data.start_altitude,
+                world,
+            ),
+        },
         part_count: data.part_count(),
         parts_reduced,
         parts_zeroed,
@@ -1216,15 +1264,15 @@ fn apply_ground_state(
     at: PacketProvenance,
     world: &mut World,
 ) {
-    if world.weapons.is_some() {
+    if world.weapons.as_ref().is_some_and(|w| w.records.turrets) {
         let vehicle = world.unit_episode(index);
         let hull = state.motion.as_ref().map(|m| m.rotation);
         let record = (source, state.unit_version, hull);
         if let Some(w) = &mut world.weapons {
             w.turrets(vehicle, state.slots, record, at, provenance);
         }
-        apply_targets(index, &state.targets, provenance, at, world);
     }
+    apply_targets(index, &state.targets, provenance, at, world);
     let Some(motion) = &state.motion else {
         world.note(Metric::GroundNoMotion);
         return;

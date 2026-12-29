@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use wrpl::Limits;
 use wrpl::ecs::EntityId;
 use wrpl::recording::{BoundaryAnomaly, Recording, StreamOutcome};
 use wrpl_reconstruct::stats::FinalResults;
@@ -15,6 +14,9 @@ use wrpl_reconstruct::{
     PlayerSlot, PositionFrame, Provenance, RecordingError, Report, StateScope, Summary, Track,
     Vehicle, WorldState, reconstruct, reconstruct_from_seek, wrpl,
 };
+
+mod cli;
+use cli::{open, parse_entity, replay_error, value};
 
 const USAGE: &str = concat!(
     "Usage: wrpl-reconstruct [options] [--] <part.wrpl>...\n",
@@ -63,26 +65,6 @@ struct Cli {
     track_csv: Option<PathBuf>,
     max_track_points: Option<usize>,
     seek_entry: Option<u16>,
-}
-
-fn parse_entity(value: &str) -> Option<EntityId> {
-    let id = if let Some((index, generation)) = value.split_once(':') {
-        let index = index.parse::<u32>().ok().filter(|&i| i <= 0xF_FFFF)?;
-        let generation = generation.parse::<u32>().ok().filter(|&g| g <= 0x3FF)?;
-        index << 10 | generation
-    } else if let Some(hex) = value.strip_prefix("0x") {
-        u32::from_str_radix(hex, 16).ok()?
-    } else {
-        value.parse().ok()?
-    };
-    (id != 0).then_some(EntityId(id))
-}
-
-fn value(
-    args: &mut dyn Iterator<Item = OsString>,
-    what: &'static str,
-) -> Result<String, &'static str> {
-    args.next().and_then(|v| v.into_string().ok()).ok_or(what)
 }
 
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Cli>, &'static str> {
@@ -184,22 +166,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> ExitCode {
-    let recording = match Recording::from_paths(&cli.paths, Limits::default()) {
+    let recording = match open(&cli.paths) {
         Ok(recording) => recording,
-        Err(error) => {
-            // An input that fails alike alone is named by its position. Its
-            // path can be private.
-            let kind = std::mem::discriminant(&error);
-            let faulty = |path| {
-                let alone = Recording::from_paths([path], Limits::default());
-                alone.is_err_and(|e| std::mem::discriminant(&e) == kind)
-            };
-            let stage = match cli.paths.iter().position(faulty) {
-                Some(i) => format!("opening input {} of {}", i + 1, cli.paths.len()),
-                None => "opening recording".to_owned(),
-            };
-            return replay_error(&stage, &error.into());
-        }
+        Err(code) => return code,
     };
     let report = match cli.seek_entry {
         None => reconstruct(&recording, cli.options.clone()),
@@ -246,11 +215,6 @@ fn run(cli: Cli) -> ExitCode {
 
 fn output_error(error: &io::Error) -> ExitCode {
     eprintln!("wrpl-reconstruct: writing output: {}", error.kind());
-    ExitCode::FAILURE
-}
-
-fn replay_error(stage: &str, error: &RecordingError) -> ExitCode {
-    eprintln!("wrpl-reconstruct: {stage}: {error}");
     ExitCode::FAILURE
 }
 
@@ -836,6 +800,7 @@ fn gameplay_text(e: &GameplayEvent) -> String {
         GameplayKind::PlayerIdentified { slot, replaced, .. } => {
             format!("PlayerIdentified slot={} replaced={replaced}", slot.0)
         }
+        GameplayKind::BotFlag { slot, is_bot } => format!("BotFlag slot={} bot={is_bot}", slot.0),
         GameplayKind::DamageChanged(d) => format!(
             "DamageChanged {} version={} parts={} lowered={} raised={} zeroed={} left_zero={} state_changed={}",
             entity_target_text(d.target),
@@ -885,6 +850,7 @@ fn kind_name(kind: &GameplayKind) -> &'static str {
         GameplayKind::UnitRespawned(_) => "UnitRespawned",
         GameplayKind::Chat(_) => "Chat",
         GameplayKind::PlayerIdentified { .. } => "PlayerIdentified",
+        GameplayKind::BotFlag { .. } => "BotFlag",
         GameplayKind::DamageChanged(_) => "DamageChanged",
         GameplayKind::StatChanged { .. } => "StatChanged",
         GameplayKind::Lifecycle { event, .. } => match event {

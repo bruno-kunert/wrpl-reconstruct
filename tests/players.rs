@@ -11,7 +11,10 @@ use wrpl_reconstruct::players::{
     Source, VehicleGap,
 };
 use wrpl_reconstruct::stats::Stat;
-use wrpl_reconstruct::{Moment, Options, PlayerSlot, Report, UnitState, reconstruct};
+use wrpl_reconstruct::weapons::ViewGap;
+use wrpl_reconstruct::{
+    Moment, Options, PlayerSlot, Report, UnitState, reconstruct, reconstruct_from_seek,
+};
 
 mod support;
 use support::*;
@@ -85,6 +88,7 @@ fn later(slot: u16, occupancy: u32) -> PlayerId {
 fn told(player: &Player<'_>) -> Vec<(u64, &'static str, Option<EntityId>)> {
     let name = |event: &PlayerEvent<'_>| match event {
         PlayerEvent::Identified { .. } => "identified",
+        PlayerEvent::BotFlag { .. } => "bot flag",
         PlayerEvent::VehicleEstablished { .. } => "established",
         PlayerEvent::VehicleCleared => "cleared",
         PlayerEvent::VehicleUnresolved { .. } => "unresolved",
@@ -872,6 +876,243 @@ fn a_team_recorded_before_its_account_belongs_to_nobody() {
     }
 }
 
+/// Public flags of a slot without another variable. 0xF is no bot, as only bit 7 tells.
+fn flags(time: u32, slot: u16, is_bot: bool) -> Packet {
+    let flags = if is_bot { 1 << 7 } else { 0xF };
+    vars(time, slot, |v| v.flags = Some(flags))
+}
+
+fn named(time: u32, slot: u16, account: i64, is_bot: Option<bool>) -> Packet {
+    vars(time, slot, |v| {
+        v.account = Some(account);
+        v.flags = is_bot.map(|is_bot| u32::from(is_bot) << 7);
+    })
+}
+
+/// The recorded flag of the slot's holder at a time.
+fn bot_at(players: &Players<'_>, slot: u16, time: u32) -> Result<bool, HistoryGap> {
+    let at = Moment::Time(time);
+    let holder = players.at(PlayerSlot(slot), at)?;
+    holder.bot_flag_at(at).map(|flag| flag.value)
+}
+
+#[test]
+fn a_bot_flag_belongs_to_the_account_and_a_missing_one_is_not_false() {
+    for format in FORMATS {
+        let packets = vec![
+            named(100, 3, 1001, Some(true)),
+            named(100, 4, 1002, None),
+            flags(200, 3, true),
+            flags(300, 3, false),
+            named(400, 3, -5, Some(true)),
+        ];
+        let report = run(format, packets, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let known = [99, 100, 299, 300, 399, 400].map(|time| bot_at(&players, 3, time));
+        assert_eq!(
+            known,
+            [
+                Err(HistoryGap::NotObserved),
+                Ok(true),
+                Ok(true),
+                Ok(false),
+                Ok(false),
+                Ok(true)
+            ]
+        );
+        assert_eq!(bot_at(&players, 4, 500), Err(HistoryGap::NotObserved));
+        assert!(of(&players, first(4)).bot_flag().is_empty());
+        // The unchanged flag at 200 ms is no entry, and the next account starts anew.
+        let person = of(&players, first(3));
+        let times: Vec<_> = person.bot_flag().iter().map(|f| f.time_ms()).collect();
+        assert_eq!(times, [Some(100), Some(300)]);
+        // Nothing is known of an account that has left the slot.
+        let left = [399, 400].map(|time| person.bot_flag_at(Moment::Time(time)));
+        let left = left.map(|flag| flag.map(|flag| flag.value));
+        assert_eq!(left, [Ok(false), Err(HistoryGap::Replaced)]);
+        let flags = person.history.iter();
+        let flags = flags.filter(|e| matches!(e.event, PlayerEvent::BotFlag { .. }));
+        assert!(flags.clone().all(|e| e.event.basis() == Basis::State));
+        assert_eq!(flags.count(), 2);
+        assert_eq!(of(&players, later(3, 1)).bot_flag().len(), 1);
+    }
+}
+
+#[test]
+fn a_view_belongs_to_the_player_who_had_the_vehicle() {
+    for format in FORMATS {
+        let aim = |time, vehicle, x| mpi(time, view(vehicle, [x, 0.0, 0.0]));
+        let packets = vec![
+            named(5, 3, 1001, None),
+            ecs(10, create(A, true, 7, 3, 3)),
+            refer(20, 3, A),
+            aim(100, A, 1.0),
+            // Another vehicle, while the first still sends a view.
+            ecs(200, create(B, false, 8, 3, 3)),
+            refer(210, 3, B),
+            aim(220, A, 2.0),
+            aim(230, B, 3.0),
+            // Another account takes the slot and the vehicle.
+            named(300, 3, 1002, None),
+            refer(310, 3, B),
+            aim(320, B, 4.0),
+            refer(400, 3, EntityId(0)),
+        ];
+        let report = run(format, packets.clone(), options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let of = |id, time| {
+            let view = of(&players, id).view_at(Moment::Time(time))?;
+            Ok(view.value.aim[0])
+        };
+        let person = [15, 50, 100, 215, 230, 305].map(|time| of(first(3), time));
+        let none = Err(ViewGap::NotObserved);
+        assert_eq!(
+            person,
+            [
+                Err(ViewGap::NoVehicle),
+                none,
+                Ok(1.0),
+                none,
+                Ok(3.0),
+                Err(ViewGap::NoVehicle)
+            ]
+        );
+        // The view at 230 ms is the one of the account before.
+        let next = [305, 310, 320, 400].map(|time| of(later(3, 1), time));
+        let no_vehicle = Err(ViewGap::NoVehicle);
+        assert_eq!(next, [no_vehicle, none, Ok(4.0), no_vehicle]);
+
+        // The timeline ends at the first reference. Then nobody is known to have it.
+        let options = Options {
+            max_timeline_events: 2,
+            ..options()
+        };
+        let report = run(format, packets, options);
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let view = players.list()[0].view_at(Moment::Time(100));
+        assert_eq!(view, Err(ViewGap::Ended));
+    }
+}
+
+#[test]
+fn a_bot_flag_does_not_outlast_a_missing_part() {
+    for format in FORMATS {
+        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let parts = [
+            vec![head(0), named(10, 3, 1001, Some(true)), next(3)],
+            vec![
+                head(1000),
+                flags(1010, 3, true), // the account is not known
+                named(1020, 3, 1001, Some(true)),
+                end(9000),
+            ],
+        ];
+        let parts = [0, 3].into_iter().zip(parts);
+        let parts: Vec<_> = parts
+            .map(|(number, packets)| part(format, number, SERVER_PLAYER_NO, packets))
+            .collect();
+        let report = run_parts(&parts, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let known = [10, 500, 1010, 1020].map(|time| bot_at(&players, 3, time));
+        let missing = Err(HistoryGap::MissingPart);
+        assert_eq!(known, [Ok(true), missing, missing, Ok(true)]);
+        // The one between is only in the history.
+        let player = of(&players, first(3));
+        assert_eq!(player.bot_flag().len(), 2);
+        let entries = player.history.iter();
+        let entries = entries.filter(|e| matches!(e.event, PlayerEvent::BotFlag { .. }));
+        let unconfirmed: Vec<_> = entries.map(|e| e.unconfirmed).collect();
+        assert_eq!(unconfirmed, [false, true, false]);
+    }
+}
+
+#[test]
+fn a_bot_flag_before_a_missing_part_is_not_of_an_account_after_it() {
+    for format in FORMATS {
+        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let parts = [
+            part(
+                format,
+                0,
+                SERVER_PLAYER_NO,
+                vec![head(0), flags(10, 3, true), next(3)],
+            ),
+            part(
+                format,
+                3,
+                SERVER_PLAYER_NO,
+                vec![head(1000), named(1010, 3, 1001, Some(false)), end(9000)],
+            ),
+        ];
+        let report = run_parts(&parts, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        assert_eq!(bot_at(&players, 3, 10), Ok(true));
+        assert_eq!(of(&players, first(3)).record.unwrap().account_id, None);
+        assert_eq!(bot_at(&players, 3, 1010), Ok(false));
+        assert_eq!(of(&players, later(3, 1)).bot_flag().len(), 1);
+    }
+}
+
+#[test]
+fn a_bot_flag_is_open_where_the_clock_or_a_limit_leaves_it_open() {
+    for format in FORMATS {
+        // Back from 300 to 200 ms.
+        let packets = vec![
+            named(100, 3, 1001, Some(true)),
+            flags(300, 3, false),
+            flags(200, 3, true),
+        ];
+        let report = run(format, packets.clone(), options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let known = [150, 200, 299, 300].map(|time| bot_at(&players, 3, time));
+        let open = Err(HistoryGap::Untimed);
+        assert_eq!(known, [Ok(true), open, open, Ok(true)]);
+        let player = of(&players, first(3));
+        let by_packet = [1, 2, 3].map(|packet| player.bot_flag_at(Moment::Packet(packet)));
+        let by_packet = by_packet.map(|flag| flag.unwrap().value);
+        assert_eq!(by_packet, [true, false, true]);
+
+        // The name and the first flag fit, the second flag ends the timeline.
+        let options = Options {
+            max_timeline_events: 2,
+            ..options()
+        };
+        let report = run(format, packets[..2].to_vec(), options);
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        assert_eq!(bot_at(&players, 3, 299), Ok(true));
+        assert_eq!(bot_at(&players, 3, 300), Err(HistoryGap::TimelineEnded));
+    }
+}
+
+#[test]
+fn a_seek_entry_knows_bot_flags_only_from_its_snapshot_on() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    for format in FORMATS {
+        let parts = [
+            (0, vec![head(0), named(10, 3, 1001, Some(false)), next(1)]),
+            (1, vec![head(1000), next(3)]),
+            (2, vec![named(2000, 3, 1001, Some(true)), next(3)]),
+            (3, vec![head(3000), flags(3010, 3, false), end(9000)]),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let parts = parts.iter().map(|p| &p[..]);
+        let recording = Recording::open(parts, Limits::default()).unwrap();
+        let report = reconstruct_from_seek(&recording, 2, options()).unwrap();
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let known = [10, 1999, 2000, 3010].map(|time| bot_at(&players, 3, time));
+        let before = Err(HistoryGap::MissingPart);
+        assert_eq!(known, [before, before, Ok(true), Ok(false)]);
+    }
+}
+
 #[test]
 fn packets_without_a_clock_leave_no_outdated_value() {
     let untimed = |packet: Packet| (packet.0, None, packet.2);
@@ -1269,7 +1510,7 @@ fn a_seek_entry_knows_slots_but_no_vehicles() {
         ),
     ];
     let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default()).unwrap();
-    let report = wrpl_reconstruct::reconstruct_from_seek(&recording, 2, options()).unwrap();
+    let report = reconstruct_from_seek(&recording, 2, options()).unwrap();
     let combat = report.combat();
     let players = combat.players().unwrap();
     assert!(players.sources.partial && !players.sources.are_whole());
@@ -1351,36 +1592,6 @@ fn a_record_beyond_the_limit_is_not_taken_for_none() {
 }
 
 #[test]
-fn a_player_without_a_reference_lost_none_in_a_missing_part() {
-    for format in FORMATS {
-        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
-        let kills = |time, kills| vars(time, 4, |v| v.kills_deaths = Some((kills, 0)));
-        let first_part = vec![
-            head(0),
-            ecs(10, create(A, true, 7, 3, 3)),
-            refer(20, 3, A),
-            next(3),
-        ];
-        let second = vec![
-            head(1000),
-            ecs(1010, create(B, false, 8, 4, 3)),
-            kills(1020, 0),
-            kills(1030, 1),
-            end(2000),
-        ];
-        // The later statistic is no evidence of a reference before the gap.
-        let parts = [(0, first_part), (3, second)];
-        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
-        let report = run_parts(&parts, options());
-        let combat = report.combat();
-        let players = combat.players().unwrap();
-        let entries = &of(&players, first(4)).history;
-        let reasons: Vec<_> = entries.iter().map(|e| e.current).collect();
-        assert_eq!(reasons, [Err(VehicleGap::NoReference); 2]);
-    }
-}
-
-#[test]
 fn a_time_over_which_the_clock_goes_back_is_open() {
     for format in FORMATS {
         let kills = |time, kills| vars(time, 3, |v| v.kills_deaths = Some((kills, 0)));
@@ -1454,6 +1665,36 @@ fn before_the_first_record_a_missing_part_or_seek_entry_is_the_reason() {
         let (none, lost) = (Some(HistoryGap::NotObserved), Some(HistoryGap::MissingPart));
         assert_eq!(of(&whole), [none, none, lost, None]);
         assert_eq!(of(&entered), [lost, lost, lost, None]);
+    }
+}
+
+#[test]
+fn a_player_without_a_reference_lost_none_in_a_missing_part() {
+    for format in FORMATS {
+        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let kills = |time, kills| vars(time, 4, |v| v.kills_deaths = Some((kills, 0)));
+        let first_part = vec![
+            head(0),
+            ecs(10, create(A, true, 7, 3, 3)),
+            refer(20, 3, A),
+            next(3),
+        ];
+        let second = vec![
+            head(1000),
+            ecs(1010, create(B, false, 8, 4, 3)),
+            kills(1020, 0),
+            kills(1030, 1),
+            end(2000),
+        ];
+        // The later statistic is no evidence of a reference before the gap.
+        let parts = [(0, first_part), (3, second)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run_parts(&parts, options());
+        let combat = report.combat();
+        let players = combat.players().unwrap();
+        let entries = &of(&players, first(4)).history;
+        let reasons: Vec<_> = entries.iter().map(|e| e.current).collect();
+        assert_eq!(reasons, [Err(VehicleGap::NoReference); 2]);
     }
 }
 

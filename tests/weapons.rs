@@ -7,10 +7,10 @@ use wrpl::version::{FORMAT_18C2D, FORMAT_18C37};
 use wrpl::{Limits, PacketType, SERVER_PLAYER_NO};
 use wrpl_reconstruct::weapons::{
     Firing, TrackGap, TrackedObject, Trigger, Turret, TurretAngles, TurretSlot, VehicleWeapons,
-    WeaponNumber, Weapons,
+    ViewGap, WeaponNumber, WeaponRecords, Weapons,
 };
 use wrpl_reconstruct::{
-    Freshness, GroundSource, Issue, Moment, Options, Provenance, Report, reconstruct,
+    Episode, Freshness, GroundSource, Issue, Moment, Options, Provenance, Report, reconstruct,
     reconstruct_from_seek,
 };
 
@@ -486,6 +486,243 @@ fn weapons_change_nothing_else_and_respect_their_limit() {
 }
 
 #[test]
+fn only_the_requested_records_count() {
+    for format in FORMATS {
+        let slots = [Some(([5, 5], [0, 0])); 3];
+        let target = sensor_target(format, 0.2, [0; 3], None);
+        let state = ground_state([0; 3], &slots, &[target]);
+        let packets = vec![
+            ecs(100, create(A, true, 7, 0, 3)),
+            mpi_at(200, ground_slots(format, id::GROUND_SYNC, 1, 0, 3, &state)),
+            mpi_at(210, view(A, [1.0, 0.0, 0.0])),
+            // Neither a view nor a shot.
+            mpi_at(220, byte_fields(A, id::F0CC, &[1])),
+            mpi_at(230, byte_fields(A, id::UNIT_SINGLE_SHOT, &[4, 0, 0])),
+        ];
+        let of = |records, limit| {
+            let options = Options {
+                weapon_records: records,
+                max_weapon_observations: limit,
+                ..options()
+            };
+            let report = run(&[recording(format, packets.clone())], options);
+            let w = report.weapons.unwrap();
+            assert_eq!(w.records, records);
+            let v = &w.vehicles[0];
+            let counts = [
+                v.states.len(),
+                v.firings.len(),
+                v.views.len(),
+                v.targets.len(),
+            ];
+            (counts, w.omitted, w.decode_errors)
+        };
+        assert_eq!(of(WeaponRecords::default(), 6), ([1; 4], 0, 1));
+        // The turrets alone would exceed this limit.
+        let firings = WeaponRecords {
+            firings: true,
+            ..WeaponRecords::NONE
+        };
+        assert_eq!(of(firings, 1), ([0, 1, 0, 0], 0, 0));
+        let views = WeaponRecords {
+            views: true,
+            ..WeaponRecords::NONE
+        };
+        assert_eq!(of(views, 1), ([0, 0, 1, 0], 0, 1));
+        let targets = WeaponRecords {
+            targets: true,
+            ..WeaponRecords::NONE
+        };
+        assert_eq!(of(targets, 1), ([0, 0, 0, 1], 0, 0));
+    }
+}
+
+#[test]
+fn a_time_over_which_the_clock_goes_back_has_no_turrets() {
+    for format in FORMATS {
+        let slots = [Some(([5, 5], [0, 0]))];
+        let packets = vec![
+            ecs(100, create(A, true, 7, 0, 3)),
+            turrets(format, 200, 1, &slots),
+            turrets(format, 300, 2, &slots),
+            turrets(format, 210, 3, &slots),
+        ];
+        let of = |limit| {
+            let options = Options {
+                max_weapon_observations: limit,
+                ..options()
+            };
+            let report = run(&[recording(format, packets.clone())], options);
+            let v = &report.weapons.unwrap().vehicles[0];
+            [205, 210, 250, 300]
+                .map(Moment::Time)
+                .into_iter()
+                .chain([Moment::Packet(2)])
+                .map(|at| v.at(at).map(|s| s.at.stream_packet_index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(1000), [Some(2), None, None, Some(4), Some(2)]);
+        assert_eq!(of(1), [Some(2), None, None, None, Some(2)]);
+    }
+}
+
+fn aim(time: u32, unit: EntityId, x: f32) -> Packet {
+    mpi_at(time, view(unit, [x, 0.0, 0.0]))
+}
+
+/// The first number of the aim at each time, or the gap.
+fn aims<const N: usize>(
+    report: &Report,
+    vehicle: Episode,
+    times: [u32; N],
+) -> [Result<f32, ViewGap>; N] {
+    times.map(|ms| {
+        let view = report.view_at(vehicle, Moment::Time(ms))?;
+        Ok(view.value.aim[0])
+    })
+}
+
+fn episodes(report: &Report) -> Vec<Episode> {
+    report.vehicles.iter().map(|v| v.episode).collect()
+}
+
+#[test]
+fn the_view_at_a_time_is_the_latest_one_of_the_vehicle_with_its_age() {
+    for format in FORMATS {
+        let packets = vec![
+            ecs(100, create(A, true, 7, 0, 3)),
+            ecs(100, create(B, false, 8, 1, 3)),
+            aim(200, A, 1.0),
+            aim(300, A, 2.0),
+            ecs(400, destroy(A)),
+            // The whole ID is used again.
+            ecs(500, create(A, false, 7, 0, 3)),
+            aim(600, A, 3.0),
+        ];
+        let report = run(&[recording(format, packets.clone())], options());
+        let [a, reused, b] = episodes(&report)[..] else {
+            panic!("three vehicles");
+        };
+        let none = Err(ViewGap::NotObserved);
+        assert_eq!(
+            aims(&report, a, [99, 199, 200, 299, 399, 400, 600]),
+            [
+                none,
+                none,
+                Ok(1.0),
+                Ok(1.0),
+                Ok(2.0),
+                Err(ViewGap::Removed),
+                Err(ViewGap::Removed)
+            ]
+        );
+        assert_eq!(
+            aims(&report, reused, [300, 599, 600]),
+            [none, none, Ok(3.0)]
+        );
+        let old = report.view_at(a, Moment::Time(350)).unwrap();
+        assert_eq!(old.freshness(350), Freshness::LastKnown { age_ms: 50 });
+        // Without any observation of weapons.
+        assert_eq!(aims(&report, b, [350]), [none]);
+
+        let of = |options| {
+            let report = run(&[recording(format, packets.clone())], options);
+            aims(&report, a, [299, 300])
+        };
+        let one = Options {
+            max_weapon_observations: 1,
+            ..options()
+        };
+        assert_eq!(of(one), [Ok(1.0), Err(ViewGap::Ended)]);
+        let unrequested = [ViewGap::NotRequested; 2].map(Err);
+        let others = Options {
+            weapon_records: WeaponRecords {
+                views: false,
+                ..WeaponRecords::default()
+            },
+            ..options()
+        };
+        assert_eq!(of(others), unrequested);
+        let without = Options {
+            max_weapon_observations: 0,
+            ..options()
+        };
+        assert_eq!(of(without), unrequested);
+    }
+}
+
+#[test]
+fn a_view_is_open_where_the_clock_or_a_missing_part_leaves_it_open() {
+    let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+    for format in FORMATS {
+        let units = [
+            ecs(100, create(A, true, 7, 0, 3)),
+            ecs(100, create(B, false, 8, 1, 3)),
+        ];
+        // The clock goes back from 300 to 200 ms.
+        let mut packets = units.to_vec();
+        packets.extend([aim(150, A, 1.0), aim(300, A, 2.0), aim(200, A, 3.0)]);
+        let report = run(&[recording(format, packets)], options());
+        let [a, b] = episodes(&report)[..] else {
+            panic!("two vehicles");
+        };
+        let open = Err(ViewGap::Untimed);
+        assert_eq!(
+            aims(&report, a, [150, 200, 299, 300]),
+            [Ok(1.0), open, open, Ok(3.0)]
+        );
+        assert_eq!(aims(&report, b, [250]), [open]);
+        let by_packet = report.view_at(a, Moment::Packet(4)).unwrap();
+        assert_eq!(by_packet.value.aim[0], 2.0);
+
+        // Part 1 is missing. The IDs are used again after it.
+        let mut before = vec![head(0)];
+        before.extend(units.clone());
+        before.extend([aim(200, A, 1.0), next(3)]);
+        let after = vec![
+            head(1000),
+            ecs(1000, create(A, false, 7, 0, 3)),
+            aim(1100, A, 2.0),
+            end(9000),
+        ];
+        let parts = [(0, before), (3, after)];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run(&parts, options());
+        let [old, new, b] = episodes(&report)[..] else {
+            panic!("three vehicles");
+        };
+        let missing = Err(ViewGap::MissingPart);
+        assert_eq!(
+            aims(&report, old, [200, 201, 1100]),
+            [Ok(1.0), missing, missing]
+        );
+        assert_eq!(aims(&report, b, [201, 1100]), [missing, missing]);
+        assert_eq!(
+            aims(&report, new, [500, 1099, 1100]),
+            [missing, Err(ViewGap::NotObserved), Ok(2.0)]
+        );
+
+        // Also a time in an earlier missing part than the last one before the vehicle.
+        let parts = [
+            (0, vec![head(0), ecs(0, create(B, true, 8, 1, 3)), next(3)]),
+            (3, vec![head(1000), next(7)]),
+            (
+                7,
+                vec![head(2000), ecs(2000, create(A, false, 7, 0, 3)), end(9000)],
+            ),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = run(&parts, options());
+        let a = episodes(&report)[0];
+        let none = Err(ViewGap::NotObserved);
+        assert_eq!(
+            aims(&report, a, [500, 1000, 1500, 2000]),
+            [missing, none, missing, none]
+        );
+    }
+}
+
+#[test]
 fn a_seek_entry_attributes_nothing() {
     let format = FORMAT_18C37;
     let slots = [Some(([5, 5], [0, 0]))];
@@ -526,41 +763,18 @@ fn a_seek_entry_attributes_nothing() {
     let ordinary = reconstruct(&recording, options()).unwrap();
     assert_eq!(ordinary.weapons.unwrap().vehicles[0].states.len(), 1);
     let entered = reconstruct_from_seek(&recording, 2, options()).unwrap();
+    let vehicle = Episode {
+        entity: A,
+        first_packet: 0,
+    };
+    let views = [249, 330].map(|time| entered.view_at(vehicle, Moment::Time(time)));
+    assert_eq!(views, [Err(ViewGap::MissingPart); 2]);
     let w = entered.weapons.unwrap();
     assert!(w.vehicles.is_empty());
     assert_eq!(w.unresolved[&Issue::UnitIndexBeforeEntry], 1);
     assert_eq!(w.unresolved[&Issue::EntityBeforeEntry], 1);
     // It exists, but nothing says that it is a vehicle.
     assert_eq!(w.unresolved[&Issue::MissingUnitStorage], 1);
-}
-
-#[test]
-fn a_time_over_which_the_clock_goes_back_has_no_turrets() {
-    for format in FORMATS {
-        let slots = [Some(([5, 5], [0, 0]))];
-        let packets = vec![
-            ecs(100, create(A, true, 7, 0, 3)),
-            turrets(format, 200, 1, &slots),
-            turrets(format, 300, 2, &slots),
-            turrets(format, 210, 3, &slots),
-        ];
-        let of = |limit| {
-            let options = Options {
-                max_weapon_observations: limit,
-                ..options()
-            };
-            let report = run(&[recording(format, packets.clone())], options);
-            let v = &report.weapons.unwrap().vehicles[0];
-            [205, 210, 250, 300]
-                .map(Moment::Time)
-                .into_iter()
-                .chain([Moment::Packet(2)])
-                .map(|at| v.at(at).map(|s| s.at.stream_packet_index))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(of(1000), [Some(2), None, None, Some(4), Some(2)]);
-        assert_eq!(of(1), [Some(2), None, None, None, Some(2)]);
-    }
 }
 
 #[test]

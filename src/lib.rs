@@ -11,6 +11,7 @@
 //! |---|---|---|
 //! | World at a time | [`Options::snapshot_times_ms`] | [`Report::snapshots`] |
 //! | World at a packet boundary | [`Options::boundaries`] | [`Report::boundaries`] |
+//! | World or one vehicle at any time, after the pass | [`Options::max_world_changes`] and [`Options::max_track_points`] | [`Report::world_at`], [`Report::vehicle_at`] |
 //! | Counts at a time | [`Options::summary_times_ms`] | [`Report::summaries`] |
 //! | World at the end | always | [`Report::final_state`] |
 //! | Entity identity and lifecycle | [`Options::max_events`] | [`Report::events`], [`Report::entity_history`] |
@@ -18,11 +19,13 @@
 //! | Player and vehicle association | always | [`WorldState::player`], [`Report::player_history`] |
 //! | Movement | [`Options::max_track_points`] | [`Report::tracks`] |
 //! | Turret angles, firing and sensor targets | [`Options::max_weapon_observations`] | [`Report::weapons`] |
+//! | Camera and aim at a time | [`Options::max_weapon_observations`] | [`Report::view_at`] |
 //! | Projectile trajectories | [`Options::max_projectile_samples`] | [`Report::projectiles`] |
 //! | Launches, hits and explosions with their vehicles and projectiles | the two options above and the timeline | [`Report::combat`] |
 //! | Tickets, zones, airfields, tasks and the phases of the match | [`Options::max_mission_events`] | [`Report::mission`] |
 //! | Captures with the credited players, and the result of the match | the timeline and the mission | [`players::Players::captures`], [`players::Players::outcome`] |
 //! | Gameplay, damage, names, chat and statistics | [`Options::max_timeline_events`] | [`Report::timeline`] |
+//! | Bot flag, statistics, vehicle and aim of a player at a time | the timeline | [`players::Player`] |
 //! | History of one player | the timeline, and the options whose records it should hold | [`combat::Combat::players`] |
 //! | Final results | always | [`Report::final_results`] |
 //! | Missing context | always | [`Report::reached_end`], [`Report::coverage`], [`Report::is_partial`] |
@@ -43,9 +46,13 @@
 //! # Ok::<(), wrpl_reconstruct::RecordingError>(())
 //! ```
 
+mod budget;
 pub mod combat;
 mod decode;
 mod error;
+#[cfg(feature = "export")]
+pub mod export;
+mod history;
 pub mod mission;
 pub mod players;
 pub mod projectiles;
@@ -78,6 +85,7 @@ use wrpl::recording::{
 };
 use wrpl::{Error, PacketType, Result};
 
+use budget::Budget;
 use world::{Retention, World};
 
 /// Bounds on retained reconstruction state and requested cutoffs. End a literal
@@ -112,28 +120,48 @@ pub struct Options {
     /// Retain tracks only for these full ECS IDs (every episode of each).
     /// `None` keeps tracks for every vehicle.
     pub track_entities: Option<BTreeSet<EntityId>>,
+    /// Retain the first this many changes of the world and steps of the clock,
+    /// for [`Report::world_at`]. Motion counts as [`Self::max_track_points`]
+    /// instead and has to be kept for all vehicles. The first change or sample that
+    /// is not kept ends the history, and later moments are
+    /// [`CutoffStatus::NotRetained`]. Zero keeps none.
+    pub max_world_changes: usize,
     /// Retain the first this many [`timeline::GameplayEvent`]s, and displaced
     /// player records with as many statistics. Later ones are counted in
     /// [`timeline::Timeline`]. With zero, no gameplay message is decoded and
-    /// [`Report::timeline`] is `None`. The timeline never changes another
-    /// report field or whether the reconstruction succeeds. Its own decode and
-    /// limit failures are counted in [`timeline::Timeline::issues`].
+    /// [`Report::timeline`] is `None`. Decode and limit failures are counted in
+    /// [`timeline::Timeline::issues`].
     pub max_timeline_events: usize,
     /// Retain the first this many weapon observations ([`weapons::Weapons`]).
     /// Each turret slot of a record counts as one. All lists end at the first that
-    /// does not fit. Zero decodes none and leaves [`Report::weapons`] `None`. They
-    /// never change another report field or whether the reconstruction succeeds.
+    /// does not fit. Zero decodes none and leaves [`Report::weapons`] `None`.
     pub max_weapon_observations: usize,
+    /// Which weapon observations to decode. The others neither count nor appear. Turret
+    /// slots are up to 99% of them and are not necessary for firing, projectiles,
+    /// combat entries and players.
+    pub weapon_records: weapons::WeaponRecords,
     /// Retain projectiles and the first this many of their observations
     /// ([`projectiles::Projectiles`]). Zero decodes none and leaves
-    /// [`Report::projectiles`] `None`. Projectiles never change another report
-    /// field or whether the reconstruction succeeds.
+    /// [`Report::projectiles`] `None`.
     pub max_projectile_samples: usize,
     /// Retain the first this many mission events, objectives and areas
     /// ([`mission::Mission`]). Zero decodes none and leaves [`Report::mission`]
-    /// `None`. The mission never changes another report field or whether the
-    /// reconstruction succeeds.
+    /// `None`.
     pub max_mission_events: usize,
+    /// Limit on the bytes of all lists above together, whichever a recording fills.
+    /// It counts [`Report::events`], the tracks, the history, the timeline, weapon
+    /// observations, projectiles and the mission with their text, and what
+    /// [`Report::combat`] and [`combat::Combat::players`] need for them. A list
+    /// ends at its first record that does not fit, as at its own limit, and says so
+    /// in the same place. [`Retained::is_exhausted`] tells the two apart. Up to this
+    /// limit, no list changes another, except that the history needs the tracks. None
+    /// ever changes the state of the world or whether the reconstruction succeeds.
+    ///
+    /// This is no limit on the memory of the process. The state of live entities and
+    /// the requested snapshots have their own limits
+    /// ([`Self::max_entities`], [`Self::max_snapshot_states`]), and the parser has
+    /// [`wrpl::Limits`].
+    pub max_retained_bytes: usize,
 }
 
 impl Default for Options {
@@ -147,10 +175,13 @@ impl Default for Options {
             max_entities: 65_536,
             max_track_points: 0,
             track_entities: None,
+            max_world_changes: 0,
             max_timeline_events: 0,
             max_weapon_observations: 0,
+            weapon_records: weapons::WeaponRecords::default(),
             max_projectile_samples: 0,
             max_mission_events: 0,
+            max_retained_bytes: 1 << 30,
         }
     }
 }
@@ -162,7 +193,8 @@ pub enum CutoffStatus {
     /// Prefix through every consecutively observed packet at or below the cutoff.
     ObservedPrefix,
     /// A packet that contributed state or a scoped gap has no replay clock.
-    /// The included summary is still a wire-order prefix, not an exact cutoff.
+    /// The included summary is still a wire-order prefix, not an exact cutoff. For
+    /// [`Report::resolve`], any packet without a clock.
     IncludesUntimedPackets,
     /// The recording never reached this cutoff. No state is extrapolated.
     BeyondObservedTime,
@@ -177,6 +209,10 @@ pub enum CutoffStatus {
     /// The cutoff lies between the last clock before a missing part and the first
     /// one after it, or is equal to both ([`Report::part_gaps`]).
     MissingPart,
+    /// [`Report::world_at`], [`Report::vehicle_at`] and [`Report::resolve`] only: the
+    /// history was not requested or ended before ([`Options::max_world_changes`]), or
+    /// [`Report::tracks`] lacks a point that it had.
+    NotRetained,
 }
 
 /// A position between two packets of one part. Unlike a clock cutoff or a
@@ -253,6 +289,19 @@ pub struct Cutoff<T> {
     pub state: Option<T>,
 }
 
+/// Use of [`Options::max_retained_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Retained {
+    /// An estimate that is meant to be too high rather than too low.
+    pub bytes: u64,
+    /// The option.
+    pub limit: u64,
+    /// Something did not fit. Each list that ended says so itself, whether for this
+    /// reason or for its own limit.
+    pub is_exhausted: bool,
+}
+
 /// The result of one pass.
 ///
 /// A seek entry's report is partial ([`Report::is_partial`]). Every state in
@@ -270,6 +319,8 @@ pub struct Report {
     /// ([`StreamCompletion::outcome`]).
     pub part_gaps: Vec<PartGap>,
     pub coverage: Coverage,
+    /// How much of [`Options::max_retained_bytes`] the lists took.
+    pub retained: Retained,
     /// One per distinct [`Options::summary_times_ms`], in time order.
     pub summaries: Vec<Cutoff<Summary>>,
     /// One per distinct [`Options::snapshot_times_ms`], in time order.
@@ -286,8 +337,9 @@ pub struct Report {
     /// episode.
     pub vehicles: Vec<VehicleInfo>,
     /// Recorded motion by vehicle episode, sorted by episode. Empty unless
-    /// [`Options::max_track_points`] is set.
+    /// [`Options::max_track_points`] is set. [`Self::world_at`] reads them.
     pub tracks: Vec<Track>,
+    history: Option<Box<history::History>>,
     /// The times over which the clock goes back.
     regressed: Option<Range<u32>>,
     /// Gameplay timeline, if [`Options::max_timeline_events`] requested one.
@@ -299,6 +351,20 @@ pub struct Report {
     pub projectiles: Option<projectiles::Projectiles>,
     /// The mission, if [`Options::max_mission_events`] requested it.
     pub mission: Option<mission::Mission>,
+    #[cfg(feature = "export")]
+    pub(crate) origin: Origin,
+}
+
+/// The recording that a report was made from. Its session is not shown.
+#[cfg(feature = "export")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Origin(pub(crate) wrpl::recording::RecordingIdentity);
+
+#[cfg(feature = "export")]
+impl std::fmt::Debug for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Origin").finish_non_exhaustive()
+    }
 }
 
 impl<T> Cutoff<T> {
@@ -383,6 +449,112 @@ impl Report {
     /// Whether a time is before the seek entry, so that nothing was read of it.
     pub(crate) fn is_before_entry(&self, time: u32) -> bool {
         matches!(self.entry, Entry::Seek(seek) if seek.time_ms.is_some_and(|first| time < first))
+    }
+
+    #[cfg(feature = "export")]
+    pub(crate) fn has_history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    /// The world at a moment, if [`Options::max_world_changes`] requested its
+    /// history. By time, this is the state that [`Options::snapshot_times_ms`]
+    /// gives, or the reason why there is none. After a missing part or a seek entry
+    /// it is as partial as that one ([`Summary::scope`]). Like a snapshot, it includes
+    /// packets without a clock before the next clock. Only [`Self::resolve`] tells
+    /// whether there are any.
+    ///
+    /// After the last packet, a [`Moment::Packet`] gives the last state. If the
+    /// recording ends with a missing part, that is the state before it, while
+    /// [`Self::final_state`] is empty.
+    ///
+    /// A state is put together for each call. For one vehicle, use
+    /// [`Self::vehicle_at`].
+    pub fn world_at(&self, at: Moment) -> std::result::Result<WorldState, CutoffStatus> {
+        let (history, packets) = self.prefix_at(at)?;
+        history.world(&self.tracks, packets)
+    }
+
+    /// One vehicle at a moment, as in [`Self::world_at`]. `None` if it is not
+    /// live or not identified then.
+    pub fn vehicle_at(
+        &self,
+        vehicle: Episode,
+        at: Moment,
+    ) -> std::result::Result<Option<Vehicle>, CutoffStatus> {
+        let (history, packets) = self.prefix_at(at)?;
+        history.vehicle(&self.tracks, vehicle, packets)
+    }
+
+    /// The last packet up to a time as a [`Moment::Packet`], if
+    /// [`Options::max_world_changes`] requested the history. The status is that of a
+    /// snapshot, or [`CutoffStatus::NoReplayTime`] before the first packet. The
+    /// packets include those without a clock before the next clock. If there are any,
+    /// the status is [`CutoffStatus::IncludesUntimedPackets`] even if they changed only
+    /// the mission or another list and not the world.
+    ///
+    /// Lookups by packet are faster than by time and never open, so resolve a time
+    /// once to look up a player, a turret and the mission at the same moment.
+    pub fn resolve(&self, time_ms: u32) -> Cutoff<Moment> {
+        let (status, state) = match self.prefix_at(Moment::Time(time_ms)) {
+            Err(status) => (status, None),
+            Ok((_, 0)) => (CutoffStatus::NoReplayTime, None),
+            Ok((history, packets)) => {
+                let last = packets - 1;
+                let is_open = history.untimed.is_some_and(|untimed| untimed <= last);
+                let status = match is_open {
+                    true => CutoffStatus::IncludesUntimedPackets,
+                    false => CutoffStatus::ObservedPrefix,
+                };
+                (status, Some(Moment::Packet(last)))
+            }
+        };
+        Cutoff {
+            requested_ms: time_ms,
+            status,
+            state,
+        }
+    }
+
+    /// The number of packets up to a moment, if the history covers them. Agrees
+    /// with [`prefix`] and [`unlocatable`].
+    fn prefix_at(&self, at: Moment) -> std::result::Result<(&history::History, u64), CutoffStatus> {
+        let history = self.history.as_deref();
+        let history = history.ok_or(CutoffStatus::NotRetained)?;
+        let packets = match at {
+            Moment::Packet(packet) => packet.saturating_add(1).min(history.packets),
+            Moment::Time(time) => {
+                if self.is_before_entry(time) {
+                    return Err(CutoffStatus::BeforeEntry);
+                }
+                if history.clock_regressed {
+                    return Err(CutoffStatus::ClockRegression);
+                }
+                let last = self.final_state.summary.through_ms;
+                if last.ok_or(CutoffStatus::NoReplayTime)? < time {
+                    return Err(CutoffStatus::BeyondObservedTime);
+                }
+                if self.part_gaps.iter().any(|gap| at.is_in_gap(gap)) {
+                    return Err(CutoffStatus::MissingPart);
+                }
+                let gap = self.part_gaps.iter().find(|gap| at.is_before(gap));
+                let gap = gap.map(|gap| {
+                    let next = gap.next.map(|next| next.stream_packet_index);
+                    next.unwrap_or(history.packets)
+                });
+                match history.before_next_clock(time).into_iter().chain(gap).min() {
+                    Some(packets) => packets,
+                    // Without all clocks, the tail need not be reached.
+                    None if history.covers(history.packets) && !self.tail_is_complete() => {
+                        return Err(CutoffStatus::IncompleteTail);
+                    }
+                    None => history.packets,
+                }
+            }
+        };
+        match history.covers(packets) {
+            true => Ok((history, packets)),
+            false => Err(CutoffStatus::NotRetained),
+        }
     }
 
     /// The model, type and owner of one vehicle episode.
@@ -514,11 +686,13 @@ fn pass<S: PartSource>(
     .ok_or(Error::UnsupportedLayout(
         "recording format, supported are 0x18C2D and 0x18C37",
     ))?;
+    let retained = Budget::new(options.max_retained_bytes);
     let mut world = World::new(Retention {
         max_entities: options.max_entities,
         max_events: options.max_events,
         max_track_points: options.max_track_points,
         track_entities: options.track_entities,
+        budget: retained.clone(),
     });
     let mut entry = anchor.map(|anchor_part| SeekEntry {
         anchor_part,
@@ -528,20 +702,28 @@ fn pass<S: PartSource>(
     if let Some(anchor_part) = anchor {
         world.enter_seek(anchor_part);
     }
+    if options.max_world_changes > 0 {
+        let limit = options.max_world_changes;
+        let history = history::State::new(limit, world.scope, retained.clone());
+        world.history = Some(Box::new(history));
+    }
     if options.max_timeline_events > 0 {
         world.enable_timeline(options.max_timeline_events);
     }
     if options.max_weapon_observations > 0 {
-        world.weapons = Some(weapons::State::new(options.max_weapon_observations));
+        let (limit, records) = (options.max_weapon_observations, options.weapon_records);
+        world.weapons = Some(weapons::State::new(limit, records, retained.clone()));
     }
     if options.max_projectile_samples > 0 {
-        world.projectiles = Some(projectiles::State::new(options.max_projectile_samples));
+        let limit = options.max_projectile_samples;
+        world.projectiles = Some(projectiles::State::new(limit, retained.clone()));
     }
     if options.max_mission_events > 0
         && let Some(first) = recording.parts().next()
     {
         let setup = mission::MissionSetup::new(first.header());
-        world.mission = Some(mission::State::new(setup, options.max_mission_events));
+        let limit = options.max_mission_events;
+        world.mission = Some(mission::State::new(setup, limit, retained.clone()));
     }
     // Cutoff -> (summary requested, snapshot requested).
     let mut cutoffs = BTreeMap::<u32, (bool, bool)>::new();
@@ -646,6 +828,9 @@ fn pass<S: PartSource>(
                         hide(&mut snapshots, time);
                     }
                     clock = Some(time);
+                    if let Some(history) = &mut world.history {
+                        history.clock(at.stream_packet_index, time);
+                    }
                     if let Some(gap) = part_gaps.last_mut() {
                         gap.lowest_ms = Some(gap.lowest_ms.map_or(time, |low| low.min(time)));
                     }
@@ -654,6 +839,8 @@ fn pass<S: PartSource>(
                         gap.next_ms = Some(time);
                     }
                     in_gap = false;
+                } else if let Some(history) = &mut world.history {
+                    history.out.untimed.get_or_insert(at.stream_packet_index);
                 }
                 decoder.apply(packet, &mut world)?;
                 if let (Some(mission), Some(time)) = (&mut world.mission, replay_time(at)) {
@@ -740,8 +927,18 @@ fn pass<S: PartSource>(
         lowest = lowest.into_iter().chain(gap.lowest_ms).min();
         gap.lowest_ms = lowest;
     }
+    if let Some(history) = &mut world.history {
+        let last = place.last_packet;
+        history.out.packets = last.map_or(0, |at| at.stream_packet_index + 1);
+        history.out.clock_regressed = clock_regressed;
+    }
     let entered_ms = entry.and_then(|entry| entry.time_ms);
     let output = world.finish(&part_gaps, regressed.as_ref(), entered_ms);
+    let retained = Retained {
+        bytes: (options.max_retained_bytes - retained.left()) as u64,
+        limit: options.max_retained_bytes as u64,
+        is_exhausted: retained.is_exhausted(),
+    };
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),
         recorder: u16::try_from(recording.identity().player_no)
@@ -750,6 +947,7 @@ fn pass<S: PartSource>(
         completion,
         part_gaps,
         coverage: output.coverage,
+        retained,
         summaries,
         snapshots,
         boundaries: boundaries
@@ -760,11 +958,14 @@ fn pass<S: PartSource>(
         events: output.events,
         vehicles: output.vehicles,
         tracks: output.tracks,
+        history: output.history,
         regressed,
         timeline: output.timeline,
         weapons: output.weapons,
         projectiles: output.projectiles,
         mission: output.mission,
+        #[cfg(feature = "export")]
+        origin: Origin(recording.identity()),
     })
 }
 

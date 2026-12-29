@@ -155,7 +155,7 @@ fn projectiles_change_nothing_else() {
         let without = run(format, reuse(), 0);
         assert_eq!(without.projectiles, None);
         assert_ne!(with.projectiles, Some(Projectiles::default()));
-        with.projectiles = None;
+        (with.projectiles, with.retained) = (None, without.retained);
         assert_eq!(format!("{with:?}"), format!("{without:?}"));
     }
 }

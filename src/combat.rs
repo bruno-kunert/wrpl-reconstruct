@@ -27,6 +27,7 @@ use wrpl::recording::PacketProvenance;
 
 use crate::Report;
 use crate::mission::MissionEvent;
+use crate::players::PlayerEntry;
 use crate::projectiles::{Projectile, ProjectileExplosion};
 use crate::state::{Episode, Freshness, Issue, Moment, Observation, VehicleInfo, replay_time};
 use crate::timeline::{GameplayEvent, GameplayKind, Hit, distinct};
@@ -42,6 +43,11 @@ const STEP: f64 = 1.0 / 48.0;
 const TOLERANCE: f64 = 0.1 * STEP;
 /// The latest state in a creation after its launch message.
 const LATEST: f64 = 2.0 * STEP + TOLERANCE;
+
+/// Bytes that [`Combat`] and [`Combat::players`] add for a record of one vehicle: an
+/// entry in each, with room to sort and look up.
+pub(crate) const JOINED_BYTES: usize =
+    size_of::<CombatEntry<'_>>() + size_of::<PlayerEntry<'_>>() + size_of::<[usize; 8]>();
 
 /// Launch messages or creations of projectiles that are in no list: beyond its
 /// limit, not decoded, or not attributed to a vehicle or projectile that is known.
@@ -329,8 +335,8 @@ impl<'r> Combat<'r> {
         places.map(move |&i| &list[i])
     }
 
-    /// The launch message of a projectile. `None` if weapon observations were
-    /// not requested, or if this report has no such projectile.
+    /// The launch message of a projectile. `None` if firing was not requested
+    /// ([`crate::weapons::WeaponRecords`]), or if this report has no such projectile.
     ///
     /// A link that nothing omitted or unread could change stays
     /// [`Launch::Message`]. For what is beyond a limit, that follows from the
@@ -507,7 +513,8 @@ struct Launches<'r> {
 /// The launch message of every projectile. A message and a projectile belong
 /// together if they fit each other and nothing else fits or could fit either.
 fn launches(report: &Report, unread: Option<u64>) -> Vec<Launch<'_>> {
-    let (Some(weapons), Some(projectiles)) = (&report.weapons, &report.projectiles) else {
+    let weapons = report.weapons.as_ref().filter(|w| w.records.firings);
+    let (Some(weapons), Some(projectiles)) = (weapons, &report.projectiles) else {
         return Vec::new();
     };
     let mut all = BTreeMap::<_, Launches<'_>>::new();

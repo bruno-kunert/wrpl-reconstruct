@@ -560,11 +560,48 @@ pub fn hit_with(
     offender: u16,
     spawner: u16,
     time: f32,
-    (uid, props): (u32, u8),
+    projectile: (u32, u8),
     parts: &[Hp],
 ) -> Vec<u8> {
+    hit_context(victim, [offender, spawner], time, projectile, parts, None)
+}
+
+/// The flight in a version-10 context.
+#[derive(Clone, Copy)]
+pub struct Flown {
+    pub explosion: bool,
+    pub direction: [f32; 3],
+    pub speed: f32,
+    pub travel: f32,
+    pub shot: f32,
+    /// Horizontal and vertical speed, and altitude.
+    pub start: [f32; 3],
+}
+
+/// Like [`hit_with`] by one unit, with a version-10 stream.
+pub fn hit_flown(
+    victim: EntityId,
+    offender: u16,
+    time: f32,
+    projectile: (u32, u8),
+    parts: &[Hp],
+    flown: Flown,
+) -> Vec<u8> {
+    let units = [offender, offender];
+    hit_context(victim, units, time, projectile, parts, Some(flown))
+}
+
+fn hit_context(
+    victim: EntityId,
+    [offender, spawner]: [u16; 2],
+    time: f32,
+    (uid, props): (u32, u8),
+    parts: &[Hp],
+    flown: Option<Flown>,
+) -> Vec<u8> {
     let mut s = Bits::default();
-    s.bytes(&1u16.to_le_bytes()); // version
+    let version: u16 = if flown.is_some() { 10 } else { 1 };
+    s.bytes(&version.to_le_bytes());
     s.bytes(&time.to_le_bytes());
     s.bytes(&[props]);
     s.bytes(&uid.to_le_bytes());
@@ -573,8 +610,15 @@ pub fn hit_with(
     for p in [4.0_f32, 5.0, 6.0] {
         s.bytes(&p.to_le_bytes());
     }
-    // 3 vectors, speed, travel, piercing, seed, stability
-    s.bytes(&[0; 72]);
+    let floats = |s: &mut Bits, values: &[f32]| {
+        values.iter().for_each(|v| s.bytes(&v.to_le_bytes()));
+    };
+    let (direction, speed, travel) =
+        flown.map_or(Default::default(), |f| (f.direction, f.speed, f.travel));
+    floats(&mut s, &direction);
+    s.bytes(&[0; 24]); // the victim's axes
+    floats(&mut s, &[speed, travel]);
+    s.bytes(&[0; 28]); // piercing, seed, stability
     s.bytes(&[0]); // no turrets
     s.bytes(&leb(parts.len() as u32));
     for &p in parts {
@@ -593,6 +637,16 @@ pub fn hit_with(
                 }
             }
         }
+    }
+    if let Some(flown) = flown {
+        s.put(u32::from(flown.explosion), 1);
+        s.put(0, 2); // support gun, other parts
+        floats(&mut s, &[flown.shot, 0.0, 0.0]); // and penetration, damage
+        s.bytes(&[0]); // no penetration table
+        s.put(0, 2); // sabot, second
+        parts.iter().for_each(|_| s.put(1, 1)); // enabled
+        floats(&mut s, &flown.start);
+        floats(&mut s, &[0.0]); // from the last hit
     }
     let mut stream = Bits::of(&leb(s.len));
     stream.bytes(&s.bytes);
@@ -746,6 +800,8 @@ pub struct PlayerVars {
     pub account: Option<i64>,
     /// Sent with the account.
     pub name: &'static [u8],
+    /// The public flags (7).
+    pub flags: Option<u32>,
     pub team: Option<u8>,
     pub owned: Option<EntityId>,
     pub score: Option<i32>,
@@ -759,6 +815,7 @@ impl PlayerVars {
             slot,
             account: None,
             name: b"p",
+            flags: None,
             team: None,
             owned: None,
             score: None,
@@ -777,6 +834,9 @@ impl PlayerVars {
             uid.extend([0; 16]);
             uid.push(9);
             values.push((2, uid));
+        }
+        if let Some(flags) = self.flags {
+            values.push((7, flags.to_le_bytes().to_vec()));
         }
         if let Some(team) = self.team {
             values.push((9, vec![team]));

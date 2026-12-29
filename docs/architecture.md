@@ -6,6 +6,8 @@
 | `decode` | Routes packets to `wrpl` decoders and keeps their context across parts |
 | `world` | Rules for episodes, bindings, associations, lifecycle, tracks and damage comparison |
 | `state` | Public state, event, motion and diagnostic types |
+| `history` | Changes of the world, and its state at any moment |
+| `budget` | The memory that all lists share |
 | `timeline` | Gameplay entries, repeats and statistic changes |
 | `stats` | Player statistics and final results |
 | `weapons` | Turret angles, firing, camera, aim and sensor targets |
@@ -13,13 +15,14 @@
 | `mission` | Tickets, zones, airfields, tasks, captures and the result |
 | `combat` | Joins of vehicles, weapons, projectiles and timeline entries |
 | `players` | Assignment of these entries to players |
+| `export` | Files of the report, only with the feature `export` |
 | `error` | `RecordingError`, a parser error with its place in the recording |
 
 `wrpl` owns the wire format. This crate selects the messages and fields it applies and keeps the decoder context that the parser leaves to its caller. That context is the ECS template registry, the message class table of each part and the ground motion histories.
 
-One pass feeds everything. Packets go through `decode` in chronological order. `world` applies each observation and emits events, track points and timeline entries. `weapons`, `projectiles` and `mission` keep their own lists. Enabling one of them or the timeline changes no other output.
+One pass feeds everything. Packets go through `decode` in chronological order. `world` applies each observation and emits events, track points and timeline entries. `weapons`, `projectiles` and `mission` keep their own lists. Enabling one of them or the timeline changes no other output, unless the lists reach `max_retained_bytes`.
 
-`combat` and `players` run after the pass, on the finished report. They borrow it and copy no record.
+`combat`, `players` and `export` run after the pass, on the finished report. They borrow it and copy no record. Lookups at a packet or time read the same lists.
 
 ## Invariants
 
