@@ -13,6 +13,8 @@ use wrpl::damage_model::PartHp;
 use wrpl::ecs::EntityId;
 use wrpl::recording::PacketProvenance;
 
+use crate::budget::{Budget, map_entry};
+use crate::combat::JOINED_BYTES;
 use crate::stats::{PlayerRecord, Stat, StatObserved};
 use crate::weapons::WeaponPosition;
 use crate::{EntityGap, Episode, EventKind, Observation, PlayerSlot, Provenance};
@@ -151,13 +153,58 @@ pub struct HitDetail {
     pub props: u32,
     /// The weapon in the list of [`Hit::spawner`].
     pub weapon: WeaponPosition,
-    /// Place of the impact, world metres. An unchecked wire value.
+    /// World metres. The place of an explosion. For a direct hit, the last simulated
+    /// place of the projectile before it, up to 0.2 s of flight short of the impact. An
+    /// unchecked wire value.
     pub position: [f32; 3],
+    pub flight: HitFlight,
     pub part_count: u16,
     /// Parts whose post-hit grade is below the grade of their pre-hit HP.
     pub parts_reduced: u16,
     /// Parts with nonzero pre-hit and zero post-hit HP.
     pub parts_zeroed: u16,
+}
+
+/// What a hit message says about the flight of its projectile, as recorded. None of
+/// the values is calculated here, and none names an intended target. They are
+/// unchecked wire values. How they were compared with other records is in
+/// `docs/combat.md`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct HitFlight {
+    /// Whether only the explosion of the projectile reached the victim. `false` is a
+    /// direct hit.
+    pub is_explosion: Option<bool>,
+    /// Direction of the flight at the hit, a unit vector in world axes. In a direct hit
+    /// it can have a part of the victim's motion in it, 6° (median) on aircraft.
+    pub direction: [f32; 3],
+    /// Speed of the projectile at the hit in m/s. With [`Self::direction`], it is not
+    /// established as the exact velocity of the impact.
+    pub speed: Option<f32>,
+    /// Straight distance in metres from the launch to the explosion or, for a direct hit,
+    /// to the hit. Neither the length of the path, which is not recorded, nor the
+    /// distance between the vehicles, as both move. The launch of indirect fire is
+    /// kilometres away from the vehicle that it names.
+    pub distance_from_launch: Option<f32>,
+    /// The start of a gun's round. A round is known only by the fact that no entity with
+    /// its number was created before the hit. `None` if one was, because the message has
+    /// the launch only for some of them
+    /// ([`crate::projectiles::Projectile::created`] has it). Also `None` after a missing
+    /// part, a seek entry or an entity packet that does not decode.
+    pub start: Option<RoundStart>,
+}
+
+/// The launch of a gun's round. The recorded [`crate::weapons::Firing::Bullet`] of
+/// the same shot has the same values, the horizontal speed within rounding, if there
+/// is one. The horizontal direction and place are not in the hit message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundStart {
+    /// Horizontal part of the velocity in m/s.
+    pub horizontal_speed: f32,
+    /// Vertical part in m/s, positive upwards.
+    pub vertical_speed: f32,
+    /// World `y` in metres, not the height above the ground.
+    pub altitude: f32,
 }
 
 /// `0xD0FE` client hit context as recorded, a client's copy of a hit context it
@@ -201,8 +248,11 @@ pub struct ClientHitDetail {
     pub role: ClientDamageRole,
     pub mission_seconds: f32,
     pub projectile_uid: u32,
-    /// Place of the impact, world metres. An unchecked wire value.
+    /// World metres. The place of an explosion. For a direct hit, the last simulated
+    /// place of the projectile before it, up to 0.2 s of flight short of the impact. An
+    /// unchecked wire value.
     pub position: [f32; 3],
+    pub flight: HitFlight,
     pub part_count: u16,
     /// Parts whose post-hit HP is below their pre-hit HP.
     pub parts_reduced: u16,
@@ -298,6 +348,15 @@ pub enum GameplayKind {
         /// part is not known.
         replaced: bool,
     },
+    /// The game's bot flag of a slot was first recorded or changed, or is recorded
+    /// again after a missing part or for a new account. A set flag does not tell that
+    /// the account is no person's: some have it until the packet that marks them as
+    /// joined.
+    /// See [`crate::players::Player::bot_flag_at`].
+    BotFlag {
+        slot: PlayerSlot,
+        is_bot: bool,
+    },
     /// `0xF04B`: an empty death notification for the recipient. An aircraft
     /// can receive more of them after the first, so do not count deaths by it.
     UnitDead {
@@ -364,7 +423,8 @@ impl GameplayKind {
             Self::Award(_)
             | Self::StatChanged { .. }
             | Self::Chat(_)
-            | Self::PlayerIdentified { .. } => [None; 3],
+            | Self::PlayerIdentified { .. }
+            | Self::BotFlag { .. } => [None; 3],
         })
     }
 
@@ -400,9 +460,9 @@ impl GameplayKind {
             | Self::UnitDead { target } => [target.owner_slot, None, None, None],
             Self::DamageChanged(d) => [d.target.owner_slot, None, None, None],
             Self::UnitRespawned(r) => [r.target.owner_slot, None, None, None],
-            Self::StatChanged { slot, .. } | Self::PlayerIdentified { slot, .. } => {
-                [Some(slot.0.into()), None, None, None]
-            }
+            Self::StatChanged { slot, .. }
+            | Self::PlayerIdentified { slot, .. }
+            | Self::BotFlag { slot, .. } => [Some(slot.0.into()), None, None, None],
             Self::Chat(_) => [None; 4],
             Self::Lifecycle { event, owner_slot } => [
                 event.player_slot().map(|s| s.0.into()),
@@ -496,7 +556,8 @@ pub enum TimelineIssue {
     /// The compact health baseline budget was full. The snapshot was not
     /// kept and the episode's next snapshot is not compared.
     DamageBaselineBudget,
-    /// The part changes of an entry exceeded [`PART_CHANGES`]. Its counts remain.
+    /// The part changes of an entry exceeded [`PART_CHANGES`] or
+    /// [`crate::Options::max_retained_bytes`]. Its counts remain.
     PartChangesOmitted,
     /// A chat packet did not decode.
     ChatDecode,
@@ -541,10 +602,19 @@ pub(crate) struct DamageBaseline {
     pub(crate) levels: Vec<wrpl::damage_model::CompactPart>,
 }
 
+/// Most players that one entry gives an entry in their histories: a hit that names
+/// three units and the victim. A new account takes less than these.
+const PLAYERS_PER_EVENT: usize = 4;
+/// A displaced record in the returned list, with its name.
+const RECORD_BYTES: usize = size_of::<PlayerRecord>() + 256;
+/// One of its statistics. A map with few has one node for eleven.
+const STAT_BYTES: usize = 5 * map_entry::<Stat, StatObserved>();
+
 /// Collector state, kept by the world while a timeline is requested.
 #[derive(Debug, Default)]
 pub(crate) struct TimelineState {
     pub(crate) max_events: usize,
+    pub(crate) budget: Budget,
     pub(crate) timeline: Timeline,
     pub(crate) damage: BTreeMap<EntityId, DamageBaseline>,
     /// A part was missing.
@@ -560,6 +630,10 @@ pub(crate) struct TimelineState {
     pub(crate) part_changes: usize,
     /// Text held by the entries, bounded by [`TEXT_BYTES`].
     pub(crate) text_bytes: usize,
+    /// The last bot flag of each slot since its account changed or a part was missing.
+    pub(crate) bot_flags: BTreeMap<PlayerSlot, bool>,
+    /// Slots whose record of an account got a bot flag while it was not unconfirmed.
+    pub(crate) flagged: BTreeSet<PlayerSlot>,
     /// Slots without a reference since another account took them.
     pub(crate) replaced: BTreeSet<PlayerSlot>,
     /// Observed messages at the current packet clock, for repeats.
@@ -589,19 +663,24 @@ impl TimelineState {
         kind: GameplayKind,
         repeat_of: Option<u64>,
     ) {
-        let text_bytes = self.text_bytes + kind.text_bytes();
+        let own_bytes = kind.text_bytes();
+        let text_bytes = self.text_bytes + own_bytes;
         if self.timeline.ended.is_none() && self.timeline.events.len() < self.max_events {
             if text_bytes <= TEXT_BYTES {
-                self.text_bytes = text_bytes;
-                self.timeline.events.push(GameplayEvent {
+                let event = GameplayEvent {
                     at,
                     provenance,
                     kind,
                     repeat_of,
-                });
-                return;
+                };
+                let more = own_bytes + PLAYERS_PER_EVENT * JOINED_BYTES;
+                if self.budget.push(&mut self.timeline.events, event, more) {
+                    self.text_bytes = text_bytes;
+                    return;
+                }
+            } else {
+                self.issue(TimelineIssue::TextBudget);
             }
-            self.issue(TimelineIssue::TextBudget);
         }
         self.timeline.ended.get_or_insert(at);
         self.timeline.omitted_events = self.timeline.omitted_events.saturating_add(1);
@@ -643,7 +722,9 @@ impl TimelineState {
         if self.timeline.ended.is_some() || self.timeline.events.len() >= self.max_events {
             return Box::default();
         }
-        if self.part_changes + parts.len() > PART_CHANGES {
+        if self.part_changes + parts.len() > PART_CHANGES
+            || !self.budget.take(size_of_val(&parts[..]))
+        {
             self.issue(TimelineIssue::PartChangesOmitted);
             return Box::default();
         }
@@ -712,6 +793,7 @@ impl TimelineState {
         self.after_gap = true;
         self.confirmed.clear();
         self.since_gap.clear();
+        self.bot_flags.clear();
     }
 
     /// Whether the account of a slot was not recorded since the last missing part.
@@ -741,6 +823,9 @@ impl TimelineState {
             self.confirmed.insert(slot);
         }
         let replaced = self.account(slot, account, unconfirmed, at);
+        if replaced || unconfirmed {
+            self.bot_flags.remove(&slot);
+        }
         let record = self.record(slot);
         if !replaced && !unconfirmed && record.name.as_deref() == Some(name) {
             return;
@@ -773,7 +858,10 @@ impl TimelineState {
             .players
             .entry(slot)
             .or_insert_with(|| PlayerRecord::new(slot));
-        let is_empty = record.team.is_none() && record.name.is_none() && record.stats.is_empty();
+        let is_empty = record.team.is_none()
+            && !self.flagged.contains(&slot)
+            && record.name.is_none()
+            && record.stats.is_empty();
         match record.account_id {
             Some(a) if a == account => false,
             None if is_empty || !unconfirmed => {
@@ -793,11 +881,15 @@ impl TimelineState {
                 );
                 self.issue(TimelineIssue::AccountChanged);
                 self.replaced.insert(slot);
+                self.flagged.remove(&slot);
                 let cost = 1 + old.stats.len();
-                if self.displaced_cost + cost <= self.max_events {
+                old.displaced = true;
+                if self.displaced_cost + cost <= self.max_events
+                    && self
+                        .budget
+                        .push(&mut self.displaced, old, RECORD_BYTES + cost * STAT_BYTES)
+                {
                     self.displaced_cost += cost;
-                    old.displaced = true;
-                    self.displaced.push(old);
                 } else {
                     self.issue(TimelineIssue::PlayerRecordOmitted);
                 }
@@ -811,6 +903,17 @@ impl TimelineState {
         let record = self.record(slot);
         if !unconfirmed {
             record.team = Some(team);
+        }
+    }
+
+    pub(crate) fn bot_flag(&mut self, slot: PlayerSlot, is_bot: bool, at: PacketProvenance) {
+        self.record(slot);
+        if !self.is_unconfirmed(slot) {
+            self.flagged.insert(slot);
+        }
+        if self.bot_flags.insert(slot, is_bot) != Some(is_bot) {
+            let kind = GameplayKind::BotFlag { slot, is_bot };
+            self.push(at, Provenance::Observed, kind);
         }
     }
 }

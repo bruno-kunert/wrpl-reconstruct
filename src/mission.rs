@@ -20,6 +20,8 @@ use wrpl::ecs::EntityId;
 use wrpl::recording::PacketProvenance;
 use wrpl::reflection::ObjectiveStatus;
 
+use crate::budget::{Budget, map_entry};
+use crate::combat::JOINED_BYTES;
 use crate::players::{PlayerId, Players};
 use crate::state::{Moment, Observation, Provenance};
 use crate::stats::{FinalResults, ResultStatus, Stat};
@@ -175,6 +177,14 @@ impl ObjectiveKind {
                 Some(area)
             }
             Self::Airfield { .. } | Self::Task { .. } => None,
+        }
+    }
+
+    fn text_bytes(&self) -> usize {
+        match self {
+            Self::Airfield { name, .. } => name.as_ref().map_or(0, |name| name.len()),
+            Self::Task { name, .. } => name.len(),
+            _ => 0,
         }
     }
 
@@ -344,7 +354,7 @@ impl MissionEvent {
     }
 }
 
-/// The state of the server, by the names of the game (`2.63.0.9`).
+/// The state of the server, by the names of the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SessionState {
     /// 1. The recording client left or the session is over.
@@ -428,6 +438,22 @@ pub struct ObjectiveState {
     pub flags: Option<Observation<ZoneFlags>>,
     pub active: Option<Observation<bool>>,
     pub status: Option<Observation<ObjectiveStatus>>,
+}
+
+impl ObjectiveState {
+    /// Takes the value of one of the objective's events.
+    fn apply(&mut self, e: &Observation<MissionEvent>) {
+        match e.value {
+            MissionEvent::Owner(_, c) => self.owner = Some(e.map(|_| c.after)),
+            MissionEvent::Progress(_, c) => self.progress = Some(e.map(|_| c.after)),
+            MissionEvent::Capturing(_, c) => self.capturing = Some(e.map(|_| c.after)),
+            MissionEvent::Integrity(_, c) => self.integrity = Some(e.map(|_| c.after)),
+            MissionEvent::Flags(_, c) => self.flags = Some(e.map(|_| c.after)),
+            MissionEvent::Active(_, c) => self.active = Some(e.map(|_| c.after)),
+            MissionEvent::Status(_, c) => self.status = Some(e.map(|_| c.after)),
+            _ => {}
+        }
+    }
 }
 
 impl Mission {
@@ -518,18 +544,46 @@ impl Mission {
         }
         let mut state = ObjectiveState::default();
         for e in events.iter().filter(|e| e.value.objective() == Some(id)) {
-            match e.value {
-                MissionEvent::Owner(_, c) => state.owner = Some(e.map(|_| c.after)),
-                MissionEvent::Progress(_, c) => state.progress = Some(e.map(|_| c.after)),
-                MissionEvent::Capturing(_, c) => state.capturing = Some(e.map(|_| c.after)),
-                MissionEvent::Integrity(_, c) => state.integrity = Some(e.map(|_| c.after)),
-                MissionEvent::Flags(_, c) => state.flags = Some(e.map(|_| c.after)),
-                MissionEvent::Active(_, c) => state.active = Some(e.map(|_| c.after)),
-                MissionEvent::Status(_, c) => state.status = Some(e.map(|_| c.after)),
-                _ => {}
-            }
+            state.apply(e);
         }
         Ok(state)
+    }
+
+    /// [`Self::objective_at`] of every objective in their order, in one pass over the
+    /// events.
+    #[cfg(feature = "export")]
+    pub(crate) fn objectives_at(
+        &self,
+        at: Moment,
+    ) -> Result<Vec<Result<ObjectiveState, MissionGap>>, MissionGap> {
+        let known = self.known(at)?;
+        let places = self.objectives.iter().zip(0..).map(|(o, i)| (o.id, i));
+        let places: BTreeMap<ObjectiveId, usize> = places.collect();
+        let mut states: Vec<Result<ObjectiveState, _>> =
+            vec![Err(MissionGap::NotObserved); self.objectives.len()];
+        for (i, e) in self.events[..known.end].iter().enumerate() {
+            let Some(id) = e.value.objective() else {
+                continue;
+            };
+            let state = &mut states[places[&id]];
+            if i < known.start {
+                *state = Err(MissionGap::MissingPart);
+            } else if e.value != MissionEvent::Defined(id) {
+                if let Ok(state) = state {
+                    state.apply(e);
+                }
+            } else {
+                *state = Ok(ObjectiveState::default());
+                let before = id.occurrence.checked_sub(1);
+                let before = before.map(|occurrence| ObjectiveId { occurrence, ..id });
+                if let Some(&before) = before.and_then(|id| places.get(&id))
+                    && states[before].is_ok()
+                {
+                    states[before] = Err(MissionGap::Replaced);
+                }
+            }
+        }
+        Ok(states)
     }
 
     /// The places of the events up to a moment, from the last missing part on.
@@ -819,7 +873,18 @@ pub(crate) struct State {
     left: bool,
     used: usize,
     limit: usize,
+    budget: Budget,
 }
+
+/// An event with its clock and its place in the joins.
+const EVENT_BYTES: usize =
+    2 * size_of::<Observation<MissionEvent>>() + size_of::<(usize, u32)>() + JOINED_BYTES;
+/// An objective without its name, with what is kept by its place and index.
+const OBJECTIVE_BYTES: usize = 2 * (size_of::<Objective>() + size_of::<Latest>())
+    + map_entry::<(ObjectiveClass, u16), usize>()
+    + map_entry::<(ObjectiveClass, u16), u32>();
+/// An area where it is known and at one zone.
+const AREA_BYTES: usize = 4 * size_of::<Observation<Arc<Area>>>() + size_of::<Area>();
 
 /// A value that a record carries for an objective.
 pub(crate) enum Value {
@@ -845,7 +910,7 @@ fn change<T: Copy + PartialEq>(last: &mut Option<T>, after: T) -> Option<Change<
 }
 
 impl State {
-    pub(crate) fn new(setup: MissionSetup, limit: usize) -> Self {
+    pub(crate) fn new(setup: MissionSetup, limit: usize, budget: Budget) -> Self {
         Self {
             out: Mission {
                 setup,
@@ -870,13 +935,14 @@ impl State {
             left: false,
             used: 0,
             limit,
+            budget,
         }
     }
 
-    /// Counts retained values against the limit.
-    fn admit(&mut self, cost: usize, at: PacketProvenance) -> bool {
+    /// Counts retained values against the limit, and their bytes against the budget.
+    fn admit(&mut self, cost: usize, bytes: usize, at: PacketProvenance) -> bool {
         let used = self.used.saturating_add(cost);
-        let fits = self.out.ended.is_none() && used <= self.limit;
+        let fits = self.out.ended.is_none() && used <= self.limit && self.budget.take(bytes);
         if fits {
             self.used = used;
         } else {
@@ -887,7 +953,7 @@ impl State {
     }
 
     fn push(&mut self, value: MissionEvent, first: bool, at: PacketProvenance) {
-        if self.admit(1, at) {
+        if self.admit(1, EVENT_BYTES, at) {
             self.out.events.push(Observation {
                 value,
                 at,
@@ -1011,8 +1077,9 @@ impl State {
     }
 
     pub(crate) fn area(&mut self, index: u16, area: Area, at: PacketProvenance) {
+        let bytes = AREA_BYTES + size_of_val(&*area.corners);
         if self.areas.get(&index).is_some_and(|a| *a.value == area)
-            || !self.admit(1 + area.corners.len(), at)
+            || !self.admit(1 + area.corners.len(), bytes, at)
         {
             return;
         }
@@ -1022,7 +1089,7 @@ impl State {
         let mut changed = Vec::new();
         for i in zones {
             let of_zone = self.out.objectives[i].kind.zone_area();
-            if of_zone.is_none_or(|zone| zone.index != index) || !self.admit(1, at) {
+            if of_zone.is_none_or(|zone| zone.index != index) || !self.admit(1, AREA_BYTES, at) {
                 continue;
             }
             let objective = &mut self.out.objectives[i];
@@ -1061,7 +1128,8 @@ impl State {
         let same = known.is_some_and(|&i| same_kind(&self.out.objectives[i].kind, &kind));
         if !same {
             let shapes = kind.zone_area().map_or(0, |zone| zone.shapes.len());
-            if !self.admit(1 + shapes, at) {
+            let bytes = OBJECTIVE_BYTES + kind.text_bytes() + shapes * AREA_BYTES;
+            if !self.admit(1 + shapes, bytes, at) {
                 // Values without this definition belong to no known objective.
                 self.live.remove(&(class, index));
                 return;

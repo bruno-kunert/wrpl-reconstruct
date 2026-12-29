@@ -24,8 +24,13 @@ Separate programs walked the packets themselves and kept their own tables of ent
 | Mission events | 102,321 | 0 |
 | Mission state at packets and times | 98,583 | 0 |
 | Projectile samples, with a second decoder | 2,491,410 | 0 |
+| World states after the pass against requested ones, at times and packets | 240,716 | 0 |
+| Camera and aim at times | 2,099,198 | 0 |
+| Direction, speed, distance and start of hits | 86,264 | 0 |
 
 Projectile positions may differ by 2 mm and velocities by 0.1 mm/s in the last check, because the second decoder rounds differently.
+
+A decoder in another language, written from the format documentation, read 27 of the recordings. All 19,075 hits, 1,297,792 records of camera and aim and 860 bot flags are equal to the [export](export.md).
 
 Some checks compare records that the game wrote independently of each other:
 
@@ -35,7 +40,7 @@ Some checks compare records that the game wrote independently of each other:
 - Winners: the other team has no tickets left in all 81 recordings that name one.
 - Final statistics equal the stored results in 41,891 of 41,892 values.
 
-The output of the CLI and the HTML report is the same as in 0.1.0 for all 127 recordings.
+Version 0.3.0 adds the bot flag to the timeline, the totals of the CLI and the HTML report. In 0.2.1, the output of both was the same as in 0.1.0 for all 127 recordings.
 
 Checks of 0.1.0 on five recordings also covered the world state at 279 times, reversed order of the parts and the totals of the HTML report.
 
@@ -48,17 +53,20 @@ Checks of 0.1.0 on five recordings also covered the world state at 279 times, re
 - missing, ambiguous and incomplete launch links, disagreeing hits and turret slots,
 - objectives that are redefined, values before a definition, ambiguous captures and contradicting results,
 - 1,000 recordings with randomly damaged clocks and payloads,
-- output limits, the size limit of the HTML page and hostile text in it.
+- output limits, the size limit of the HTML page and hostile text in it,
+- states at any time against requested ones, also in random recordings,
+- the export: missing values, references between files, truncation, hostile text, failing writers and both formats read with Python.
 
 ## Performance
 
 | 127 recordings | Mean time | Longest | Peak memory |
 |---|---:|---:|---:|
-| Default report | 0.53 s | 3.9 s | 12 MiB |
-| Timeline | 0.54 s | 3.8 s | 18 MiB |
-| Timeline, weapons, projectiles and mission, with player histories | 0.75 s | 5.2 s | 214 MiB |
-| CLI with `--gameplay` | 0.53 s | 3.7 s | 19 MiB |
-| HTML report with names | 0.65 s | 4.5 s | 106 MiB |
+| Default report | 0.48 s | 3.3 s | 13 MiB |
+| Timeline | 0.49 s | 3.4 s | 20 MiB |
+| Timeline, weapons, projectiles and mission, with player histories | 0.67 s | 4.6 s | 221 MiB |
+| CLI with `--gameplay` | 0.48 s | 3.4 s | 20 MiB |
+| HTML report with names | 0.57 s | 3.8 s | 108 MiB |
+| `wrpl-export` with its default collections | 0.56 s | 4.6 s | 181 MiB |
 
 Wall time and peak resident memory of the whole process. Release build with Rust 1.100 on Linux, AMD Ryzen 5 3600X, warm file cache, one run per recording. The recordings with the longest times are naval battles. The HTML example keeps every movement sample, which dominates its memory. The largest page has 11.8 MB.
 
@@ -68,10 +76,12 @@ Recordings are untrusted input. `wrpl::Limits` bounds what the parser allocates.
 
 | Bound | Default | When exceeded |
 |---|---:|---|
+| `max_retained_bytes` | 1 GiB | Shared by all lists below that are kept. Each ends at its first record that does not fit |
 | `max_entities` | 65,536 | Error. Further entries of `Report::vehicles` are counted, not kept. |
 | `max_snapshot_states` | 262,144 | Error |
 | `max_events` | 65,536 | Later events are counted, not kept |
 | `max_track_points` | 0 | Later points are counted, not kept |
+| `max_world_changes` | 0 | The history of the world ends there. Later states are `CutoffStatus::NotRetained` |
 | `max_timeline_events` | 0 | Later entries are counted, not kept |
 | `max_weapon_observations` | 0 | All lists of weapon observations end there. Each turret slot of a record counts |
 | `max_projectile_samples` | 0 | Later projectiles, samples and explosions are counted, not kept |
@@ -79,10 +89,14 @@ Recordings are untrusted input. `wrpl::Limits` bounds what the parser allocates.
 | Names, keys and chat text | 16 MiB | The timeline ends there |
 | Model path | 256 bytes | The model is dropped and counted |
 | Results rows | 4,096 | Later rows are counted, not kept |
+| `ExportOptions::max_bytes` | 8 GiB | Error, nothing is written |
+| Requested times of an export | 100,000 | Error, nothing is written |
 
-World state and totals continue after an output cap. `Combat` and `Players` have no limit of their own. They hold an entry of 96 bytes for each record of the lists.
+World state and totals continue after an output cap. Reaching one is no error, so check the counts of what was left out, `Players::sources` or the manifest of an export before you take a list for complete. `Report::is_clean` does not cover it. A lookup that depends on what was left out gives a gap, never an older value.
 
-In the largest recordings, naval battles from servers, 10,000,000 weapon observations are not enough for the whole match in 6 of the 127. No recording needs more than 404,000 projectile observations or 4,000 mission events.
+`max_retained_bytes` counts the capacity of the lists, their text, and what `Combat` and `Players` add for each record. `Report::retained` tells how much was used and whether something did not fit. It is an estimate for the lists and no limit on the memory of the process. Live entities, requested states, the parser's buffers and the allocator come on top. With all collections of an export, the largest naval battle uses about 700 MiB of it, and none of the 127 recordings reaches the default.
+
+In the largest recordings, naval battles from servers, 10,000,000 weapon observations are not enough for the whole match in 6 of the 127. Nearly all are turret angles, which `Options::weapon_records` can leave out. No recording needs more than 404,000 projectile observations or 4,000 mission events.
 
 The tools set these limits:
 
@@ -103,7 +117,7 @@ Too many states are an error. So is a page that would exceed its size, whatever 
 ### What is not bounded
 
 - Processing time has no limit. It grows with the decompressed size, which can be far larger than the file, and with the number and size of the requested states. The whole recording is processed before the page size is known.
-- Memory is bounded by the limits above, but not low. At the limits, crafted recordings needed 0.5 GB for movement samples and 1.3 GB for a state every second.
+- Memory of the lists is bounded, but not low. In crafted recordings that fill them, the process took up to 113 MiB more than `max_retained_bytes`. A state every second of a crafted recording needed 1.3 GB, which `max_snapshot_states` bounds.
 - Browser time has no limit either. Crafted pages of 40 to 64 MiB took Firefox and Chromium 1 to 10 s to open. With 60,000 vehicles each change of the world state took 4 s.
 
 Run the tools with a time and memory limit of the system on files from unknown sources.
@@ -117,4 +131,4 @@ The crate contains no `unsafe` code.
 - One match recorded by both a client and the server. None was available, so client and server recordings were only compared as groups.
 - Missing parts in the middle, reuse of a whole projectile ID and redefined objectives. They occur in synthetic tests only.
 - Client recordings of naval battles.
-- Fuzzing of this crate. It has no fuzz target.
+- Fuzzing in this repository. The reconstruction, its lookups, limits and export were fuzzed during development, but the targets are not included.

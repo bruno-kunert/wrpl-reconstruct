@@ -2,6 +2,7 @@
 //! events, tracks and diagnostics.
 
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,6 +14,8 @@ use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{Error, Result};
 
 use crate::PartGap;
+use crate::budget::{Budget, map_entry};
+use crate::history::{self, History};
 use crate::mission::{self, Mission};
 use crate::projectiles::{self, Projectile, ProjectileClass, ProjectileCreation, Projectiles};
 use crate::state::*;
@@ -23,16 +26,16 @@ use crate::timeline::{
 use crate::weapons::{self, TrackGap, TrackedObject, Weapons};
 
 #[derive(Debug)]
-struct Entity {
-    episode: Episode,
-    created: PacketProvenance,
-    vehicle: Option<Box<Vehicle>>,
+pub(crate) struct Entity {
+    pub(crate) episode: Episode,
+    pub(crate) created: PacketProvenance,
+    pub(crate) vehicle: Option<Box<Vehicle>>,
 }
 
 /// A player's latest reference. `target` is `None` for a clear, otherwise the
 /// episode it is pinned to or the gap at its observation.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Player {
+pub(crate) struct Player {
     owned_unit: Observation<EntityId>,
     target: Option<std::result::Result<Episode, EntityGap>>,
 }
@@ -40,10 +43,10 @@ struct Player {
 /// The state being reconstructed. [`WorldState`] is its public form.
 #[derive(Debug)]
 pub(crate) struct World {
-    entities: BTreeMap<EntityId, Entity>,
+    pub(crate) entities: BTreeMap<EntityId, Entity>,
     slots: BTreeMap<u32, SlotHistory>,
     indices: BTreeSet<(UnitIndex, EntityId)>,
-    players: BTreeMap<PlayerSlot, Player>,
+    pub(crate) players: BTreeMap<PlayerSlot, Player>,
     /// Player refs to a full ID not created yet, at most one per slot.
     pending: BTreeSet<(EntityId, PlayerSlot)>,
     coverage: Coverage,
@@ -56,8 +59,10 @@ pub(crate) struct World {
     last_untimed_state_packet: Option<u64>,
     retention: Retention,
     /// Where the state above begins.
-    scope: StateScope,
-    unattached: BTreeMap<EntityId, UnattachedStatus>,
+    pub(crate) scope: StateScope,
+    pub(crate) unattached: BTreeMap<EntityId, UnattachedStatus>,
+    /// Present only while changes of the state above are requested.
+    pub(crate) history: Option<Box<history::State>>,
     /// Present only while a gameplay timeline is requested. Never feeds back
     /// into the state, events or coverage above.
     timeline: Option<Box<TimelineState>>,
@@ -78,6 +83,7 @@ pub(crate) struct Output {
     pub(crate) vehicles: Vec<VehicleInfo>,
     pub(crate) tracks: Vec<Track>,
     pub(crate) coverage: Coverage,
+    pub(crate) history: Option<Box<History>>,
     pub(crate) timeline: Option<Timeline>,
     pub(crate) weapons: Option<Weapons>,
     pub(crate) projectiles: Option<Projectiles>,
@@ -85,12 +91,13 @@ pub(crate) struct Output {
 }
 
 /// Bounds and selections for retained reconstruction output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Retention {
     pub(crate) max_entities: usize,
     pub(crate) max_events: usize,
     pub(crate) max_track_points: usize,
     pub(crate) track_entities: Option<BTreeSet<EntityId>>,
+    pub(crate) budget: Budget,
 }
 
 impl World {
@@ -111,6 +118,7 @@ impl World {
             retention,
             scope: StateScope::FromStart,
             unattached: BTreeMap::new(),
+            history: None,
             timeline: None,
             weapons: None,
             projectiles: None,
@@ -121,6 +129,7 @@ impl World {
     pub(crate) fn enable_timeline(&mut self, max_events: usize) {
         self.timeline = Some(Box::new(TimelineState {
             max_events,
+            budget: self.retention.budget.clone(),
             ..TimelineState::default()
         }));
     }
@@ -168,6 +177,16 @@ impl World {
             resolved: self.resolve_entity(entity),
             owner_slot: self.owner_claim(entity),
         }
+    }
+
+    /// Whether the number of a projectile in a hit is that of a gun's round, because no
+    /// entity had it so far. False if there can be entities that are not known.
+    pub(crate) fn is_round(&self, number: u32) -> bool {
+        let issues = &self.coverage.issues;
+        let mut unread = [Issue::EcsDecode, Issue::AfterPartBoundary].iter();
+        !self.is_partial()
+            && !unread.any(|issue| issues.contains_key(issue))
+            && !ever_created(&self.slots, EntityId(number))
     }
 
     fn owner_claim(&self, id: EntityId) -> Option<i32> {
@@ -291,6 +310,9 @@ impl World {
         self.players.clear();
         self.pending.clear();
         self.unattached.clear();
+        if let Some(h) = &mut self.history {
+            h.enter(packet, self.scope);
+        }
         if let Some(t) = &mut self.timeline {
             t.lose();
         }
@@ -338,7 +360,8 @@ impl World {
         }
     }
 
-    fn track(&mut self, episode: Episode, point: TrackPoint) {
+    /// Returns whether the point is kept.
+    fn track(&mut self, episode: Episode, point: TrackPoint) -> bool {
         if self.retention.max_track_points == 0
             || self
                 .retention
@@ -346,15 +369,31 @@ impl World {
                 .as_ref()
                 .is_some_and(|ids| !ids.contains(&episode.entity))
         {
-            return;
+            return false;
         }
-        if self.track_points < self.retention.max_track_points {
+        let fits = self.coverage.omitted_track_points == 0
+            && self.track_points < self.retention.max_track_points;
+        let budget = &self.retention.budget;
+        let fits = fits
+            && match self.tracks.entry(episode) {
+                Entry::Occupied(mut points) => budget.push(points.get_mut(), point, 0),
+                Entry::Vacant(place) => {
+                    const NEW: usize = map_entry::<Episode, Vec<TrackPoint>>() + size_of::<Track>();
+                    let mut points = Vec::new();
+                    let fits = budget.push(&mut points, point, NEW);
+                    if fits {
+                        place.insert(points);
+                    }
+                    fits
+                }
+            };
+        if fits {
             self.track_points += 1;
-            self.tracks.entry(episode).or_default().push(point);
         } else {
             self.coverage.omitted_track_points =
                 self.coverage.omitted_track_points.saturating_add(1);
         }
+        fits
     }
 
     /// Resolves within the current registry only. For a non-live ID, the recent
@@ -489,6 +528,7 @@ impl World {
                 .map(|(episode, points)| Track { episode, points })
                 .collect(),
             coverage: self.coverage,
+            history: self.history.map(|h| h.finish()),
             timeline: self.timeline.map(|t| t.finish()),
             weapons: self.weapons.map(|w| w.finish(gaps, regressed)),
         }
@@ -557,13 +597,14 @@ impl World {
         ) {
             self.mirror(kind, at, provenance, owner);
         }
-        if self.events.len() < self.retention.max_events {
-            self.events.push(Observation {
-                value: kind,
-                at,
-                provenance,
-            });
-        } else {
+        let event = Observation {
+            value: kind,
+            at,
+            provenance,
+        };
+        let fits =
+            self.coverage.omitted_events == 0 && self.events.len() < self.retention.max_events;
+        if !fits || !self.retention.budget.push(&mut self.events, event, 0) {
             self.coverage.omitted_events = self.coverage.omitted_events.saturating_add(1);
         }
     }
@@ -600,7 +641,7 @@ impl World {
         self.record_generation(id)?;
         // A status retained before this creation is not this episode's, as in
         // ordinary traversal, which drops statuses that precede creation.
-        self.unattached.remove(&id);
+        self.detach(id, at);
         let episode = Episode {
             entity: id,
             first_packet: at.stream_packet_index,
@@ -613,6 +654,9 @@ impl World {
                 vehicle: None,
             },
         );
+        if let Some(h) = &mut self.history {
+            h.create(episode, at);
+        }
         self.note(Metric::EntityCreated);
         self.event(EventKind::EntityCreated(episode), at, Provenance::Observed);
         while let Some(slot) = self.take_pending(id) {
@@ -624,6 +668,9 @@ impl World {
             }
             if let Some(player) = self.players.get_mut(&slot) {
                 player.target = Some(Ok(episode));
+                if let Some(h) = &mut self.history {
+                    h.player(slot, *player, at.stream_packet_index);
+                }
             }
             self.note(Metric::PlayerRefBoundOnCreation);
             self.event(
@@ -633,6 +680,15 @@ impl World {
             );
         }
         Ok(true)
+    }
+
+    /// Drops the retained status of a full ID that has no vehicle.
+    fn detach(&mut self, id: EntityId, at: PacketProvenance) {
+        if self.unattached.remove(&id).is_some()
+            && let Some(h) = &mut self.history
+        {
+            h.unattached(id, None, at.stream_packet_index);
+        }
     }
 
     /// Removes one pending player reference to this full ID.
@@ -662,7 +718,7 @@ impl World {
     }
 
     pub(crate) fn destroy(&mut self, id: EntityId, at: PacketProvenance) -> Result<()> {
-        self.unattached.remove(&id);
+        self.detach(id, at);
         if let Some(p) = &mut self.projectiles {
             p.remove(id, at);
         }
@@ -687,6 +743,9 @@ impl World {
             self.ecs_reference(id, at);
             return Ok(());
         };
+        if let Some(h) = &mut self.history {
+            h.remove(id, at.stream_packet_index);
+        }
         if let Some(t) = &mut self.timeline
             && let Some(baseline) = t.damage.remove(&id)
         {
@@ -838,6 +897,9 @@ impl World {
         } else if version_malformed {
             unit.unit_version = None;
         }
+        if let Some(h) = &mut self.history {
+            h.storage(id, unit, at.stream_packet_index);
+        }
         let index = unit.unit_index.map(|o| o.value);
         let owner = unit.owner_slot.map(|o| o.value);
         let current = unit.is_owner_current.map(|o| o.value);
@@ -975,6 +1037,9 @@ impl World {
             target,
         };
         let previous = self.players.insert(slot, player);
+        if let Some(h) = &mut self.history {
+            h.player(slot, player, at.stream_packet_index);
+        }
         if let Some(old) = previous {
             self.pending.remove(&(old.owned_unit.value, slot));
         }
@@ -1096,7 +1161,11 @@ impl World {
         match self.vehicle_mut(id) {
             Ok((episode, unit)) => {
                 let previous = unit.state.map(|o| o.value);
-                unit.state = Some(Observation::observed(state, at));
+                let observed = Observation::observed(state, at);
+                unit.state = Some(observed);
+                if let Some(h) = &mut self.history {
+                    h.status(id, observed);
+                }
                 self.mark_state(at);
                 if previous != Some(state) {
                     self.note(Metric::UnitStatusChanged);
@@ -1138,14 +1207,15 @@ impl World {
                         )?;
                     }
                     let episode = self.entities.get(&id).map(|e| e.episode);
-                    self.unattached.insert(
-                        id,
-                        UnattachedStatus {
-                            entity: id,
-                            episode,
-                            state: Observation::observed(state, at),
-                        },
-                    );
+                    let status = UnattachedStatus {
+                        entity: id,
+                        episode,
+                        state: Observation::observed(state, at),
+                    };
+                    self.unattached.insert(id, status);
+                    if let Some(h) = &mut self.history {
+                        h.unattached(id, Some(status), at.stream_packet_index);
+                    }
                     self.mark_state(at);
                     self.note(Metric::UnattachedStatusObserved);
                 }
@@ -1172,24 +1242,14 @@ impl World {
         };
         match self.indexed_vehicle(index) {
             Ok((unit_index, episode, v)) => {
-                let sample = Observation {
+                v.observe(Observation {
                     value: motion,
                     at,
                     provenance,
-                };
-                match motion {
-                    Motion::Aircraft(state) => v.aircraft = Some(sample.map(|_| state)),
-                    Motion::Ground(state) => {
-                        let latest = match state.source {
-                            GroundSource::F074 => &mut v.ground_f074,
-                            GroundSource::F073 => &mut v.ground_f073,
-                        };
-                        *latest = Some(sample.map(|_| state));
-                    }
-                }
+                });
                 self.mark_state(at);
                 self.note(resolved);
-                self.track(
+                let is_kept = self.track(
                     episode,
                     TrackPoint {
                         at,
@@ -1198,6 +1258,9 @@ impl World {
                         motion,
                     },
                 );
+                if let Some(h) = &mut self.history {
+                    h.motion(episode.entity, &motion, is_kept, at.stream_packet_index);
+                }
             }
             Err(issue) => {
                 self.issue(issue, at);
@@ -1292,6 +1355,7 @@ mod tests {
             max_events: 0,
             max_track_points: 0,
             track_entities: None,
+            budget: Budget::default(),
         });
         let at = PacketProvenance {
             part_number: 0,

@@ -12,9 +12,10 @@
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
-cargo +1.89.0 check --locked --all-targets
+cargo +1.89.0 check --locked --all-targets --all-features
+cargo test --locked
 cargo test --locked --all-features
-cargo build --release --locked
+cargo build --release --locked --all-features
 ```
 
 The [CI workflow](.github/workflows/ci.yml) runs them on Linux and runs the tests and the release build on Windows.

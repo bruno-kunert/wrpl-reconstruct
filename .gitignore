@@ -2,3 +2,4 @@
 *.wrpl
 *.html
 !/examples/html_report/page.html
+/demo-export/

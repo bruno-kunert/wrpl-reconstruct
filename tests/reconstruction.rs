@@ -2024,7 +2024,7 @@ fn a_cutoff_on_both_sides_of_a_missing_part_has_no_state() {
 
 #[test]
 fn a_time_before_a_seek_entry_keeps_its_reason_across_a_missing_part() {
-    use wrpl_reconstruct::reconstruct_from_seek;
+    use wrpl_reconstruct::{Moment, reconstruct_from_seek};
     let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
     for format in [FORMAT_18C2D, FORMAT_18C37] {
         // The clock goes back below the entry, and 5 ms is on both sides of the gap.
@@ -2040,6 +2040,8 @@ fn a_time_before_a_seek_entry_keeps_its_reason_across_a_missing_part() {
         let options = Options {
             summary_times_ms: vec![5, 15],
             snapshot_times_ms: vec![5, 15],
+            max_world_changes: 100,
+            max_track_points: 100,
             ..Options::default()
         };
         let report = reconstruct_from_seek(&recording.unwrap(), 2, options).unwrap();
@@ -2047,6 +2049,8 @@ fn a_time_before_a_seek_entry_keeps_its_reason_across_a_missing_part() {
         let reasons = [CutoffStatus::BeforeEntry, CutoffStatus::ClockRegression];
         assert_eq!([0, 1].map(|i| report.summaries[i].status), reasons);
         assert_eq!([0, 1].map(|i| report.snapshots[i].status), reasons);
+        let found = [5, 15].map(|ms| report.world_at(Moment::Time(ms)).unwrap_err());
+        assert_eq!(found, reasons);
     }
 }
 

@@ -1,6 +1,6 @@
 # Reconstruction semantics
 
-This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.1/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
+This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.2/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
 
 ## Principles
 
@@ -15,6 +15,23 @@ This page defines what the reported values mean. The wire format itself is descr
 Times are packet-clock milliseconds. Packets without a clock are marked, not placed at zero. A cutoff includes every packet at that time.
 
 `CutoffStatus` tells whether a requested time could be located. A time beyond the end, an incomplete tail or a clock that goes backwards gives no state. `Observation::freshness` separates a value recorded at the cutoff from a last known one and gives its age.
+
+## States at any time
+
+`Options::snapshot_times_ms` gives states at times that are known before the pass. For any other time, `Options::max_world_changes` keeps the changes of the world. Movement comes from the tracks, so `max_track_points` has to hold them for all vehicles.
+
+| Question | Call |
+|---|---|
+| World at a time or after a packet | `Report::world_at` |
+| One vehicle | `Report::vehicle_at` |
+| One packet for several lookups | `Report::resolve` |
+
+- `resolve` gives the last packet up to a time. Pass it to `Players::at`, `Player::vehicle_at`, `VehicleWeapons::at`, `Mission::team_at` and the others. They then show the same moment, and lookups by packet are faster.
+- By time, the state is the one of `snapshot_times_ms`, or there is none for the same `CutoffStatus`. Nothing is interpolated.
+- The history ends at the first change or motion sample that is not kept. From there on the answer is `CutoffStatus::NotRetained`, never an older state.
+- `world_at` puts a state together for each call, in 40 to 400 µs in ten recordings. `vehicle_at` takes less than 1 µs.
+
+[`playback`](../examples/playback.rs) is a complete example.
 
 ## Identity
 

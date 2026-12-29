@@ -8,7 +8,7 @@
 use std::error::Error;
 
 use wrpl_reconstruct::players::{Player, PlayerEvent as E};
-use wrpl_reconstruct::weapons::Firing;
+use wrpl_reconstruct::weapons::{Firing, WeaponRecords};
 use wrpl_reconstruct::wrpl::{Limits, recording::Recording};
 use wrpl_reconstruct::{Episode, Options, PlayerSlot, RecordingError, Report, reconstruct};
 
@@ -28,6 +28,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_timeline_events: 1_000_000,
         // Optional: firing and projectiles.
         max_weapon_observations: 10_000_000,
+        // Without turret angles, which are most observations of ships.
+        weapon_records: WeaponRecords {
+            firings: true,
+            ..WeaponRecords::NONE
+        },
         max_projectile_samples: 2_000_000,
         ..Options::default()
     };

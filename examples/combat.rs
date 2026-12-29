@@ -6,6 +6,7 @@ use std::error::Error;
 
 use wrpl_reconstruct::combat::{Combat, Launch};
 use wrpl_reconstruct::projectiles::Projectile;
+use wrpl_reconstruct::weapons::WeaponRecords;
 use wrpl_reconstruct::wrpl::weapon::trigger_name;
 use wrpl_reconstruct::wrpl::{Limits, recording::Recording};
 use wrpl_reconstruct::{Episode, Options, RecordingError, Report, reconstruct, replay_time};
@@ -21,6 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_projectile_samples: 2_000_000,
         // Launch messages.
         max_weapon_observations: 10_000_000,
+        // Without turret angles, which are most observations of ships.
+        weapon_records: WeaponRecords {
+            firings: true,
+            ..WeaponRecords::NONE
+        },
         // Hits.
         max_timeline_events: 1_000_000,
         ..Options::default()

@@ -6,10 +6,13 @@ use wrpl::recording::Recording;
 use wrpl::version::{FORMAT_18C2D, FORMAT_18C37};
 use wrpl::{Limits, PacketType, SERVER_PLAYER_NO};
 use wrpl_reconstruct::combat::{Combat, CombatKind, Launch, TurretLink};
+use wrpl_reconstruct::players::Source;
 use wrpl_reconstruct::projectiles::{Projectile, ProjectileEnd};
-use wrpl_reconstruct::timeline::GameplayKind;
-use wrpl_reconstruct::weapons::{TurretSlot, WeaponPosition};
-use wrpl_reconstruct::{Freshness, Issue, Moment, Options, Report, reconstruct};
+use wrpl_reconstruct::timeline::{GameplayKind, HitFlight, RoundStart};
+use wrpl_reconstruct::weapons::{TurretSlot, WeaponPosition, WeaponRecords};
+use wrpl_reconstruct::{
+    Freshness, Issue, Moment, Options, Report, reconstruct, reconstruct_from_seek,
+};
 
 mod support;
 use support::*;
@@ -408,6 +411,132 @@ fn a_hit_needs_the_ammunition_of_the_projectile() {
         assert_eq!(combat.conflicting_hits(), 1);
         // Neither the damage nor the clock makes a link.
         assert_eq!(combat.projectile_entries(p).count(), 1);
+    }
+}
+
+const FLOWN: Flown = Flown {
+    explosion: false,
+    direction: [0.0, -0.6, 0.8],
+    speed: 700.0,
+    travel: 510.0,
+    shot: 500.0,
+    start: [800.0, -5.0, 60.0],
+};
+
+/// The flight in each hit.
+fn flights(report: &Report) -> Vec<HitFlight> {
+    let events = report.timeline.iter().flat_map(|t| &t.events);
+    let hits = events.filter_map(|e| match &e.kind {
+        GameplayKind::Hit(hit) => hit.detail,
+        _ => None,
+    });
+    hits.map(|detail| detail.flight).collect()
+}
+
+#[test]
+fn a_hit_has_the_recorded_flight_and_a_start_only_for_a_round() {
+    for format in FORMATS {
+        let by = |time, number, flown| mpi(time, hit_flown(B, 7, 1.0, (number, 9), &[], flown));
+        let burst = Flown {
+            explosion: true,
+            ..FLOWN
+        };
+        let mut packets = vehicles();
+        packets.extend([
+            missile(1000, SHOT, true, A, 1.0),
+            by(1100, 77, FLOWN),
+            by(1200, SHOT.0, burst),
+            ecs(1300, destroy(SHOT)),
+            // Still the number of an entity, also when its slot has the next one.
+            by(1400, SHOT.0, FLOWN),
+            missile(1410, EntityId(SHOT.0 + 1), false, A, 1.41),
+            by(1420, SHOT.0, burst),
+            // An older context without these fields.
+            mpi(1500, hit_with(B, 7, 7, 1.0, (78, 9), &[])),
+        ]);
+        let of = |options| flights(&run(format, packets.clone(), options));
+        let found = of(options());
+        let [round, entity, removed, reused, old] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(round.is_explosion, Some(false));
+        assert_eq!(round.direction, FLOWN.direction);
+        assert_eq!(round.speed, Some(700.0));
+        // Not the 510 m that the message has as `travelDistance`.
+        assert_eq!(round.distance_from_launch, Some(500.0));
+        let start = RoundStart {
+            horizontal_speed: 800.0,
+            vertical_speed: -5.0,
+            altitude: 60.0,
+        };
+        assert_eq!(round.start, Some(start));
+        assert_eq!((entity.is_explosion, entity.start), (Some(true), None));
+        assert_eq!(entity.speed, Some(700.0));
+        assert_eq!((removed.start, reused.start), (None, None));
+        assert_eq!(
+            (
+                old.is_explosion,
+                old.speed,
+                old.distance_from_launch,
+                old.start
+            ),
+            (None, None, None, None)
+        );
+        // Whether an entity has the number does not depend on the other lists.
+        let alone = Options {
+            max_projectile_samples: 0,
+            max_weapon_observations: 0,
+            ..options()
+        };
+        assert_eq!(of(alone), found);
+    }
+}
+
+#[test]
+fn a_round_has_no_start_if_an_entity_with_its_number_can_be_unknown() {
+    for format in FORMATS {
+        let head = |time| (PacketType::ReplayHeaderInfo, Some(time), class_sync());
+        let round = |time| mpi(time, hit_flown(B, 7, 1.0, (77, 9), &[], FLOWN));
+        let has_start = |report: &Report| -> Vec<bool> {
+            let flights = flights(report);
+            // The other values do not depend on it.
+            assert!(flights.iter().all(|f| f.speed == Some(700.0)));
+            flights.iter().map(|f| f.start.is_some()).collect()
+        };
+        // A packet with entities that does not decode.
+        let cut = ecs(1100, vec![wrpl::ecs::kind::CREATION, 0, 0x80]);
+        let packets = [vehicles(), vec![round(1000), cut, round(1200)]].concat();
+        let report = run(format, packets, options());
+        assert_eq!(has_start(&report), [true, false]);
+
+        // A missing part, and an entry at a seek snapshot.
+        let of = |parts: Vec<(u16, Vec<Packet>)>, seek: Option<u16>| {
+            let parts = parts.into_iter();
+            let parts: Vec<_> = parts
+                .map(|(number, packets)| part(format, number, SERVER_PLAYER_NO, packets))
+                .collect();
+            let parts = parts.iter().map(|p| &p[..]);
+            let recording = Recording::open(parts, Limits::default()).unwrap();
+            has_start(&match seek {
+                None => reconstruct(&recording, options()).unwrap(),
+                Some(part) => reconstruct_from_seek(&recording, part, options()).unwrap(),
+            })
+        };
+        let first = [vec![head(0)], vehicles(), vec![round(1000)]].concat();
+        let last = vec![head(3000), round(3000), end(9000)];
+        let gap = vec![
+            (0, [first.clone(), vec![next(3)]].concat()),
+            (3, last.clone()),
+        ];
+        assert_eq!(of(gap, None), [true, false]);
+        let seek = vec![
+            (0, [first, vec![next(1)]].concat()),
+            (1, vec![head(1500), next(3)]),
+            (2, vec![head(2000), next(3)]),
+            (3, last),
+        ];
+        assert_eq!(of(seek.clone(), None), [true, true]);
+        assert_eq!(of(seek, Some(2)), [false]);
     }
 }
 
@@ -979,6 +1108,34 @@ fn hits_that_an_omitted_record_could_explain_are_marked() {
 }
 
 #[test]
+fn firing_that_was_not_requested_is_not_missing() {
+    for format in FORMATS {
+        let mut packets = vehicles();
+        packets.extend([
+            ecs(1500, launch_shell(A, 19, 0, 1.5)),
+            missile(1520, SHOT, true, A, 1.5 + STEP),
+        ]);
+        let of = |firings| {
+            let options = Options {
+                weapon_records: WeaponRecords {
+                    firings,
+                    ..WeaponRecords::default()
+                },
+                ..options()
+            };
+            let report = run(format, packets.clone(), options);
+            let combat = report.combat();
+            let launch = combat
+                .launch_of(&list(&report)[0])
+                .map(|launch| launch != Launch::Missing);
+            (launch, combat.players().unwrap().sources.weapons)
+        };
+        assert_eq!(of(true), (Some(true), Source::Whole));
+        assert_eq!(of(false), (None, Source::NotRequested));
+    }
+}
+
+#[test]
 fn the_options_do_not_affect_each_other() {
     for format in FORMATS {
         let mut packets = vehicles();
@@ -1005,6 +1162,7 @@ fn the_options_do_not_affect_each_other() {
         assert_eq!(both.projectiles, projectiles.projectiles);
         for mut report in [both, weapons, projectiles] {
             (report.weapons, report.projectiles) = (None, None);
+            report.retained = none.retained;
             assert_eq!(format!("{report:?}"), format!("{none:?}"));
         }
     }

@@ -35,7 +35,7 @@ use crate::timeline::{
     Award, ClientHit, DamageChange, DamageNotice, EntityTarget, GameplayKind, Hit, Kill, TargetGap,
     Timeline, TimelineIssue, UnitRespawn, UnitTarget,
 };
-use crate::weapons::Firing;
+use crate::weapons::{Firing, View, ViewGap};
 
 /// One account at one slot of the recording. Not a person across recordings. An
 /// account that returns to a slot after another one is another player here, with
@@ -187,6 +187,7 @@ pub enum VehicleGap {
 
 /// Why a value at a moment is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryGap {
     /// Nothing was recorded for this account up to the packet.
     NotObserved,
@@ -201,6 +202,9 @@ pub enum HistoryGap {
     /// packet without one can have changed the value before it. A lookup by packet has no
     /// such gap.
     Untimed,
+    /// Another account took the slot before the moment ([`Player::replaced`]). Only of
+    /// [`Player::bot_flag_at`].
+    Replaced,
 }
 
 impl From<Untimed> for HistoryGap {
@@ -239,6 +243,7 @@ pub struct Player<'a> {
     /// player twice, such as a hit on an own vehicle, gives two entries.
     pub history: Vec<PlayerEntry<'a>>,
     statistics: BTreeMap<Stat, Vec<Observation<i32>>>,
+    bot_flag: Vec<Observation<bool>>,
     report: &'a Report,
     /// The first packet that names the account.
     first: Option<PacketProvenance>,
@@ -271,6 +276,10 @@ pub enum PlayerEvent<'a> {
     /// The recorded name or account of the slot.
     Identified {
         name: &'a [u8],
+    },
+    /// The first or a changed bot flag ([`Player::bot_flag_at`]).
+    BotFlag {
+        is_bot: bool,
     },
     /// The player's reference and the owner claim of [`PlayerEntry::vehicle`] agree
     /// from here on. `previous` is the vehicle established before, if any. This is
@@ -405,6 +414,7 @@ impl PlayerEvent<'_> {
             | Self::OwnerLost
             | Self::HealthChanged(_) => Basis::Transition,
             Self::Identified { .. }
+            | Self::BotFlag { .. }
             | Self::VehicleCleared
             | Self::VehicleUnresolved { .. }
             | Self::VehicleState(_) => Basis::State,
@@ -457,9 +467,10 @@ impl Combat<'_> {
             Some(None) => Source::Whole,
             Some(Some(at)) => Source::Ended(at),
         };
+        let firings = report.weapons.as_ref().filter(|w| w.records.firings);
         let sources = Sources {
             timeline: source(Some(timeline.ended)),
-            weapons: source(report.weapons.as_ref().map(|w| w.ended)),
+            weapons: source(firings.map(|w| w.ended)),
             projectiles: source(report.projectiles.as_ref().map(|p| p.ended)),
             reached_end: report.reached_end(),
             skips_a_part: !report.part_gaps.is_empty(),
@@ -632,6 +643,7 @@ impl<'a> Player<'a> {
             vehicles: Vec::new(),
             history: Vec::new(),
             statistics: BTreeMap::new(),
+            bot_flag: Vec::new(),
             report,
             first: None,
             unconfirmed: Vec::new(),
@@ -695,6 +707,26 @@ impl<'a> Player<'a> {
         Ok((!at.includes(until)?).then_some(vehicle))
     }
 
+    /// The latest camera and aim of the player's vehicle at a moment, however old they
+    /// are ([`Observation::freshness`]). Only those recorded since the vehicle is
+    /// established for the player ([`Self::vehicle_at`]), as earlier ones can be
+    /// another player's. For any vehicle, see [`Report::view_at`].
+    pub fn view_at(&self, at: Moment) -> Result<&'a Observation<View>, ViewGap> {
+        let own = self.vehicle_at(at).map_err(|gap| match gap {
+            HistoryGap::NotObserved => ViewGap::NotObserved,
+            HistoryGap::TimelineEnded => ViewGap::Ended,
+            HistoryGap::MissingPart => ViewGap::MissingPart,
+            HistoryGap::Untimed => ViewGap::Untimed,
+            HistoryGap::Replaced => ViewGap::NoVehicle,
+        })?;
+        let own = own.ok_or(ViewGap::NoVehicle)?;
+        let view = self.report.view_at(own.episode, at)?;
+        match view.at.stream_packet_index < own.from.stream_packet_index {
+            true => Err(ViewGap::NotObserved),
+            false => Ok(view),
+        }
+    }
+
     /// The first recorded value of a statistic and each changed one, with the
     /// packets that carried them. Snapshots are sent from time to time, so a
     /// change can be older than its packet, and one step can hold several. After
@@ -709,15 +741,50 @@ impl<'a> Player<'a> {
     /// The latest value of a statistic that was recorded up to a moment. One from
     /// before a missing part is not known to be valid after it.
     pub fn statistic_at(&self, stat: Stat, at: Moment) -> Result<Observation<i32>, HistoryGap> {
-        known_at(self.report, at)?;
-        let last = at.latest(self.statistic(stat), |value| Some(value.at))?;
-        let value = *last.ok_or_else(|| match self.is_record_omitted() {
+        let last = self.latest_at(self.statistic(stat), at)?;
+        last.ok_or_else(|| match self.is_record_omitted() {
             true => HistoryGap::TimelineEnded,
             false => not_observed(self.report, at),
-        })?;
-        match self.crosses_gap(value.at, at) {
+        })
+    }
+
+    /// The first recorded bot flag of the account and each changed one, with the packets
+    /// that carried them. A flag that is recorded again after a missing part is here
+    /// too. Flags from times when the account was not confirmed
+    /// ([`Self::is_confirmed_at`]) are entries of [`Self::history`] only.
+    pub fn bot_flag(&self) -> &[Observation<bool>] {
+        &self.bot_flag
+    }
+
+    /// Whether the game marked the player as a bot at a moment. An error says that this
+    /// is not known, not that the player is a person.
+    ///
+    /// The flag is the game's own. Besides the game's bots, an account of a person can have
+    /// it at first and lose it in the packet that marks the player as joined, so ask for
+    /// the moment of interest. A flag that is not set does not say that a client is
+    /// connected.
+    pub fn bot_flag_at(&self, at: Moment) -> Result<Observation<bool>, HistoryGap> {
+        let last = self.latest_at(&self.bot_flag, at)?;
+        if let Some(replaced) = self.replaced
+            && at.includes(replaced)?
+        {
+            return Err(HistoryGap::Replaced);
+        }
+        last.ok_or_else(|| not_observed(self.report, at))
+    }
+
+    /// The last of some values up to a moment. One from before a missing part is an
+    /// error after it.
+    fn latest_at<T: Copy>(
+        &self,
+        values: &[Observation<T>],
+        at: Moment,
+    ) -> Result<Option<Observation<T>>, HistoryGap> {
+        known_at(self.report, at)?;
+        let last = at.latest(values, |value| Some(value.at))?.copied();
+        match last.is_some_and(|value| self.crosses_gap(value.at, at)) {
             true => Err(HistoryGap::MissingPart),
-            false => Ok(value),
+            false => Ok(last),
         }
     }
 
@@ -1055,6 +1122,14 @@ impl<'a> Walk<'a> {
                 }
                 let event = PlayerEvent::Identified { name };
                 self.push(Ok(player), None, event, source);
+            }
+            &GameplayKind::BotFlag { slot, is_bot } => {
+                let player = self.holder(slot);
+                let known = &mut self.list[player].player;
+                if !known.is_unconfirmed() {
+                    known.bot_flag.push(Observation::observed(is_bot, at));
+                }
+                self.push(Ok(player), None, PlayerEvent::BotFlag { is_bot }, source);
             }
             &GameplayKind::StatChanged {
                 slot,

@@ -33,7 +33,9 @@ pub enum Moment {
     /// After this packet.
     Packet(u64),
     /// After the last packet with a clock up to this time in milliseconds. A
-    /// change in a packet without a clock can leave the value open.
+    /// change in a packet without a clock can leave the value open. The mission
+    /// counts it from the next clock on, and [`crate::Report::world_at`] includes it.
+    /// [`crate::Report::resolve`] gives one packet for all lookups.
     Time(u32),
 }
 
@@ -332,6 +334,20 @@ impl Vehicle {
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// Takes a sample as the latest of its carrier.
+    pub(crate) fn observe(&mut self, sample: Observation<Motion>) {
+        match sample.value {
+            Motion::Aircraft(state) => self.aircraft = Some(sample.map(|_| state)),
+            Motion::Ground(state) => {
+                let latest = match state.source {
+                    GroundSource::F074 => &mut self.ground_f074,
+                    GroundSource::F073 => &mut self.ground_f073,
+                };
+                *latest = Some(sample.map(|_| state));
+            }
+        }
     }
 }
 
