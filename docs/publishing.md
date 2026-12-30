@@ -2,7 +2,7 @@
 
 Releases are Git tags of this repository. The crate is not on crates.io and `publish = false` prevents an accidental upload.
 
-The `wrpl` name on crates.io belongs to an unrelated project. This crate therefore uses the WRPL 0.2.2 parser from its Git tag. Cargo drops the Git source when it packages a crate. It then looks for `wrpl` 0.2.2 on crates.io, finds only the unrelated project and fails.
+The `wrpl` name on crates.io belongs to an unrelated project. This crate therefore uses the WRPL 0.2.3 parser from its Git tag. Cargo drops the Git source when it packages a crate. It then looks for `wrpl` 0.2.3 on crates.io, finds only the unrelated project and fails.
 
 ## Plan for crates.io
 

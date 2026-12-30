@@ -23,6 +23,7 @@ use crate::timeline::{
     DAMAGE_BASELINE_PARTS, DamageBaseline, DamageChange, EntityTarget, GameplayKind, PartChange,
     TargetGap, Timeline, TimelineIssue, TimelineState, UnitTarget,
 };
+use crate::vehicle_state::{self, VehicleStates};
 use crate::weapons::{self, TrackGap, TrackedObject, Weapons};
 
 #[derive(Debug)]
@@ -72,6 +73,9 @@ pub(crate) struct World {
     /// Present only while projectiles are requested. Like the timeline, it
     /// never feeds back.
     pub(crate) projectiles: Option<projectiles::State>,
+    /// Present only while vehicle states are requested. Like the timeline, it never
+    /// feeds back.
+    pub(crate) states: Option<vehicle_state::State>,
     /// Present only while the mission is requested. Like the timeline, it never
     /// feeds back.
     pub(crate) mission: Option<mission::State>,
@@ -87,6 +91,7 @@ pub(crate) struct Output {
     pub(crate) timeline: Option<Timeline>,
     pub(crate) weapons: Option<Weapons>,
     pub(crate) projectiles: Option<Projectiles>,
+    pub(crate) states: Option<VehicleStates>,
     pub(crate) mission: Option<Mission>,
 }
 
@@ -122,6 +127,7 @@ impl World {
             timeline: None,
             weapons: None,
             projectiles: None,
+            states: None,
             mission: None,
         }
     }
@@ -509,16 +515,18 @@ impl World {
         s
     }
 
-    /// `regressed` are the times over which the clock goes back, and `entered_ms` is the
-    /// clock of a seek entry.
+    /// `regressed` are the times over which the clock goes back, `entered_ms` is the
+    /// clock of a seek entry and `end_ms` the highest clock.
     pub(crate) fn finish(
         self,
         gaps: &[PartGap],
         regressed: Option<&Range<u32>>,
         entered_ms: Option<u32>,
+        end_ms: Option<u32>,
     ) -> Output {
         Output {
             projectiles: self.projectiles.map(projectiles::State::finish),
+            states: self.states.map(|s| s.finish(gaps, regressed, end_ms)),
             mission: self.mission.map(|m| m.finish(gaps, entered_ms)),
             events: self.events,
             vehicles: self.vehicles.into_values().collect(),
@@ -766,6 +774,9 @@ impl World {
         });
         if let Some(w) = &mut self.weapons {
             w.remove(entity.episode, at);
+        }
+        if let Some(s) = &mut self.states {
+            s.remove(entity.episode, at);
         }
         if entity.created.part_number != at.part_number {
             self.note(Metric::EntityRemovedAcrossParts);

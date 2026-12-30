@@ -103,6 +103,78 @@ impl Moment {
     }
 }
 
+/// Up to where the observations of one vehicle are known, for lookups by moment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Extent {
+    ended: Option<PacketProvenance>,
+    /// The times over which the clock goes back.
+    regressed: Option<Range<u32>>,
+    /// The last missing part before the creation.
+    entered: Option<PartGap>,
+    /// The first missing part since the creation.
+    lost: Option<PartGap>,
+}
+
+/// Why the latest observation up to a moment need not be the latest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtentGap {
+    MissingPart,
+    Untimed,
+    Removed,
+    Ended,
+}
+
+impl From<Untimed> for ExtentGap {
+    fn from(_: Untimed) -> Self {
+        Self::Untimed
+    }
+}
+
+impl Extent {
+    pub(crate) fn new(
+        episode: Episode,
+        ended: Option<PacketProvenance>,
+        gaps: &[PartGap],
+        regressed: Option<&Range<u32>>,
+    ) -> Self {
+        let after = |at: PacketProvenance| at.stream_packet_index <= episode.first_packet;
+        let first = gaps.partition_point(|gap| gap.next.is_some_and(after));
+        Self {
+            ended,
+            regressed: regressed.cloned(),
+            entered: first.checked_sub(1).map(|last| gaps[last]),
+            lost: gaps.get(first).copied(),
+        }
+    }
+
+    /// Whether the latest observation up to a moment is known to be the latest.
+    pub(crate) fn known_at(
+        &self,
+        at: Moment,
+        removed: Option<PacketProvenance>,
+    ) -> Result<(), ExtentGap> {
+        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap))
+            || self.entered.is_some_and(|gap| at.is_in_gap(&gap));
+        if is_lost {
+            return Err(ExtentGap::MissingPart);
+        }
+        if at.is_ambiguous(self.regressed.as_ref()) {
+            return Err(ExtentGap::Untimed);
+        }
+        for (last, gap) in [
+            (removed, ExtentGap::Removed),
+            (self.ended, ExtentGap::Ended),
+        ] {
+            if let Some(last) = last
+                && at.includes(last)?
+            {
+                return Err(gap);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A value with the packet that supplied it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation<T> {

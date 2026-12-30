@@ -1174,6 +1174,111 @@ fn sampled_objectives_are_those_of_single_lookups() {
 }
 
 #[test]
+fn vehicle_states_have_a_row_for_each_value() {
+    let states = |keep: usize| {
+        let gun = |ms, seq, rounds: &[u16]| {
+            let loads: [LoadWords<'_>; 2] = [Some((0x10, [1.0, 7.5], rounds)), None];
+            (Mpi, Some(ms), ground_loads(FORMAT_18C37, seq, &loads))
+        };
+        let ecs = |ms, data| (Ecs, Some(ms), data);
+        let mpi = |ms, data| (Mpi, Some(ms), data);
+        let parts = server(
+            FORMAT_18C37,
+            vec![
+                (ReplayHeaderInfo, Some(0), class_sync()),
+                ecs(10, create(A, true, 7, 3, 3)),
+                ecs(20, create(B, false, 8, 4, 3)),
+                gun(1000, 1, &[20, 0xffff]),
+                gun(1500, 2, &[20, 0xffff]),
+                mpi(1600, crew(A, 1, &[(0, false, -1.0), (255, true, 9.0)])),
+                mpi(1700, rearm(A, 0.1)),
+                mpi(1750, rearm(A, 0.0)),
+                ecs(2000, repair_sync(A, -1.0, 1.0)),
+                ecs(3000, part_restored(A, 4, 217, 1.0)),
+                ecs(3000, repair_sync(A, -1.0, -1.0)),
+                ecs(4000, extinguish_sync(A, [5.0, 2.0, -1.0], 2)),
+                ecs(5000, extinguish_sync(A, [-1.0, -1.0, -1.0], 2)),
+                ecs(6000, stowage_sync(B, &[None], &[Some((3, None)), None])),
+                end(9000),
+            ],
+        );
+        let options = ExportOptions {
+            collections: [Collection::Vehicles, Collection::VehicleStates].into(),
+            ..ExportOptions::default()
+        };
+        let recording = open(&parts);
+        let keep = Options {
+            max_vehicle_states: keep,
+            ..options.reconstruction()
+        };
+        let report = reconstruct(&recording, keep.clone()).unwrap();
+        let combat = report.combat();
+        let dir = Dir::new(&format!("states-{}", keep.max_vehicle_states));
+        let out = dir.0.join("out");
+        let exporter = Exporter::new(&recording, &combat, &options).unwrap();
+        let written = exporter.write_dir(&out).unwrap();
+        let sources = manifest(&out)["reconstruction"]["sources"].clone();
+        (Tables::of(&parts, &options, keep), written, sources)
+    };
+    let (tables, written, sources) = states(1000);
+    assert!(written.complete);
+    assert_eq!(sources["vehicle_states"]["omitted"], 0);
+    let rows = tables.get(
+        "vehicle_states",
+        &["vehicle", "kind", "first.time_ms", "last.time_ms"],
+    );
+    let expected = [
+        "20:0@1 load 1000 1500",
+        "20:0@1 repair 2000 2000",
+        "20:0@1 repair 3000 3000",
+        "20:0@1 repair_end 3000 3000",
+        "20:0@1 part_restored 3000 3000",
+        "20:0@1 replenishment 1700 1700",
+        "20:0@1 replenishment 1750 1750",
+        "20:0@1 crew 1600 1600",
+        "20:0@1 extinguisher 4000 4000",
+        "20:0@1 extinguisher 5000 5000",
+        "20:0@1 extinguishing_end 5000 5000",
+        "21:0@2 stowage 6000 6000",
+    ];
+    assert_eq!(rows, expected);
+    let data = |i: usize| tables.0["vehicle_states"][i]["data"].clone();
+    // A set without a limit has no number, so neither has the sum.
+    let load = data(0);
+    assert_eq!(
+        (&load["turret_slot"], &load["next_bullet_set"]),
+        (&0.into(), &1.into())
+    );
+    assert!(load["rounds"].is_null() && load["weapon_position"].is_null());
+    assert_eq!(load["by_set"], serde_json::json!([20, null]));
+    assert_eq!(
+        data(3),
+        serde_json::json!({"completed": true, "restored_parts": 1})
+    );
+    assert_eq!(
+        (&data(5)["weapons"], &data(5)["end"]),
+        (&"bullet".into(), &"ran_out".into())
+    );
+    assert!(data(6)["seconds"].is_null() && data(6)["end"].is_null());
+    let members = &data(7)["members"];
+    assert_eq!(members[0]["replacement_seconds"], Value::Null);
+    assert_eq!(members[1]["occupant"], Value::Null);
+    assert_eq!(members[1]["replacement_seconds"], 9.0);
+    assert_eq!(data(10)["completed"], false);
+    assert_eq!(
+        data(11),
+        serde_json::json!({"timer_seconds": [null], "places": [{"raw_kind": 3, "amount": null}, null]})
+    );
+
+    let (tables, written, sources) = states(2);
+    let truncated = written.files.iter().filter(|f| f.truncated).map(|f| f.name);
+    assert_eq!(truncated.collect::<Vec<_>>(), ["vehicle_states"]);
+    assert!(!written.complete);
+    assert_eq!(tables.0["vehicle_states"].len(), 2);
+    assert_eq!(sources["vehicle_states"]["ended_ms"], 1700);
+}
+
+#[test]
 fn a_report_without_the_data_is_an_error() {
     let parts = demo::parts();
     let recording = open(&parts);
@@ -1185,6 +1290,13 @@ fn a_report_without_the_data_is_an_error() {
     for (keep, lacking) in [
         (Options::default(), Collection::Players),
         (only_one_vehicle, Collection::Movement),
+        (
+            Options {
+                max_vehicle_states: 0,
+                ..options.reconstruction()
+            },
+            Collection::VehicleStates,
+        ),
     ] {
         let report = reconstruct(&recording, keep).unwrap();
         let combat = report.combat();

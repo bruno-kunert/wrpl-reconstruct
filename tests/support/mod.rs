@@ -188,6 +188,17 @@ pub fn aircraft(format: u32, index: u16) -> Vec<u8> {
 }
 
 pub fn aircraft_at(format: u32, index: u16, position: [f32; 3]) -> Vec<u8> {
+    aircraft_with(format, index, position, &[])
+}
+
+/// With the rounds of each weapon, and those of its bullet sets.
+pub fn aircraft_with(
+    format: u32,
+    index: u16,
+    position: [f32; 3],
+    weapons: &[(i32, &[i32])],
+) -> Vec<u8> {
+    let zigzag = |v: i32| leb(((v << 1) ^ (v >> 31)) as u32);
     let mut w = Bits::default();
     w.put(1, 1);
     w.bytes(&leb(u32::from(index)));
@@ -195,7 +206,14 @@ pub fn aircraft_at(format: u32, index: u16, position: [f32; 3]) -> Vec<u8> {
     w.put(0, 1);
     w.bytes(&[0; 4]);
     w.put(0, 2);
-    w.put(0, 8); // no weapons
+    w.bytes(&zigzag(weapons.len() as i32));
+    for (rounds, sets) in weapons {
+        w.bytes(&zigzag(*rounds));
+        w.bytes(&zigzag(sets.len() as i32));
+        for rounds in *sets {
+            w.bytes(&zigzag(*rounds));
+        }
+    }
     for p in position {
         w.bytes(&p.to_le_bytes());
     }
@@ -298,6 +316,36 @@ pub fn ground_slots(
     slots: u8,
     data: &[u8],
 ) -> Vec<u8> {
+    let mut w = ground_record(seq, dist, slots, data);
+    w.put(0, 3);
+    ground_message(format, message, w)
+}
+
+/// Words of a weapon's load state: the bullet set byte, start of loading, time of the
+/// next shot, and rounds by set.
+pub type LoadWords<'a> = Option<(u8, [f32; 2], &'a [u16])>;
+
+/// A complete record of unit 7 with the load state of each slot.
+pub fn ground_loads(format: u32, seq: u16, loads: &[LoadWords<'_>]) -> Vec<u8> {
+    let state = ground_state([0; 3], &vec![None; loads.len()], &[]);
+    let mut w = ground_record(seq, 0, loads.len() as u8, &state);
+    w.put(0b01, 2);
+    for load in loads {
+        w.put(u32::from(load.is_some()), 1);
+        if let Some((sets, seconds, rounds)) = load {
+            w.bytes(&[*sets]);
+            w.bytes(&seconds.map(f32::to_le_bytes).concat());
+            w.bytes(&[rounds.len() as u8]);
+            for rounds in *rounds {
+                w.bytes(&rounds.to_le_bytes());
+            }
+        }
+    }
+    w.put(0, 1);
+    ground_message(format, id::GROUND_SYNC, w)
+}
+
+fn ground_record(seq: u16, dist: u8, slots: u8, data: &[u8]) -> Bits {
     let mut w = Bits::default();
     w.bytes(&[7, 0, 8, 0]);
     w.bytes(&400.0_f32.to_le_bytes());
@@ -313,7 +361,10 @@ pub fn ground_slots(
     w.bytes(&leb(data.len() as u32));
     w.align();
     w.bytes(data);
-    w.put(0, 3);
+    w
+}
+
+fn ground_message(format: u32, message: u16, mut w: Bits) -> Vec<u8> {
     w.align();
     if format == FORMAT_18C37 {
         w.put(0, 1);
@@ -731,16 +782,17 @@ pub fn compact(
 
 /// The classes with messages in the tests. All sort after the placeholders of
 /// [`class_sync`].
-const CLASSES: [u32; 6] = [
+const CLASSES: [u32; 7] = [
     ecs::message_class::MSG_5EF9D823,
     ecs::message_class::DAMAGE_PART_KILLED,
     ecs::message_class::DAMAGE_PART_RESTORED,
     ecs::message_class::SPAWN_BULLET,
+    ecs::message_class::DAS_NET_EVENT,
     ecs::message_class::UNIT_LAUNCH_SHELL,
     ecs::message_class::REPAIR_SYSTEM_NET_SYNC,
 ];
 
-/// Type-8 class table: 41 received classes (6-bit IDs).
+/// Type-8 class table: 42 received classes (6-bit IDs).
 pub fn class_sync() -> Vec<u8> {
     let hashes: Vec<u32> = (1..=35).chain(CLASSES).collect();
     let mut t8 = (hashes.len() as u16).to_le_bytes().to_vec();
@@ -777,6 +829,102 @@ pub fn part_restored(entity: EntityId, part: i16, global: i16, hp: f32) -> Vec<u
     ]
     .concat();
     ecs_message(entity, ecs::message_class::DAMAGE_PART_RESTORED, &body)
+}
+
+/// Seconds of delay and of remaining repair.
+pub fn repair_sync(entity: EntityId, delay: f32, remaining: f32) -> Vec<u8> {
+    let mut body = Bits::of(&[0; 4]);
+    body.bytes(&[delay, remaining].map(f32::to_le_bytes).concat());
+    body.put(0, 1);
+    let class = ecs::message_class::REPAIR_SYSTEM_NET_SYNC;
+    ecs_message(entity, class, &body.bytes)
+}
+
+/// A crew layout with the replacement seconds of each member, by its occupant and
+/// whether it is lost.
+pub fn crew(unit: EntityId, alive: u8, members: &[(u8, bool, f32)]) -> Vec<u8> {
+    crew_healed(unit, alive, members, -1.0)
+}
+
+/// As [`crew`], with the time from which on the crew can be healed again.
+pub fn crew_healed(unit: EntityId, alive: u8, members: &[(u8, bool, f32)], ready: f32) -> Vec<u8> {
+    let mut w = Bits::of(&[members.len() as u8, alive]);
+    w.put(1, 1);
+    for (occupant, is_lost, seconds) in members {
+        w.bytes(&[*occupant]);
+        w.put(u32::from(*is_lost), 1);
+        w.put(0, 1);
+        w.bytes(&seconds.to_le_bytes());
+    }
+    w.bytes(&ready.to_le_bytes());
+    let fields = fields(&[(2, &w.bytes, w.len)]);
+    reflect(&[(unit_object(1, unit), fields)])
+}
+
+/// `timeToRearmNextBullet`.
+pub fn rearm(unit: EntityId, seconds: f32) -> Vec<u8> {
+    unit_seconds(unit, 78, seconds)
+}
+
+/// A variable of a ground vehicle or ship with a time.
+pub fn unit_seconds(unit: EntityId, variable: u16, seconds: f32) -> Vec<u8> {
+    reflection(&unit_object(1, unit), variable, &seconds.to_le_bytes())
+}
+
+/// `isCrewRegenerating` of a tank.
+pub fn regenerating(unit: EntityId, is_on: bool) -> Vec<u8> {
+    let fields = fields(&[(193, &[u8::from(is_on) << 7], 1)]);
+    reflect(&[(unit_object(1, unit), fields)])
+}
+
+/// A daScript event by its type and fields.
+fn das_event(entity: EntityId, event: u32, fields: &Bits) -> Vec<u8> {
+    let mut stream = Bits::of(&event.to_le_bytes());
+    stream.append(fields);
+    let body = [leb(stream.len), stream.bytes].concat();
+    ecs_message(entity, ecs::message_class::DAS_NET_EVENT, &body)
+}
+
+/// `EventFireSystemNetSync` with the words of its list.
+pub fn fire_sync(entity: EntityId, is_burning: bool, words: &[i32]) -> Vec<u8> {
+    let mut w = Bits::default();
+    w.put(u32::from(is_burning), 1);
+    w.bytes(&leb(words.len() as u32));
+    words.iter().for_each(|word| w.bytes(&word.to_le_bytes()));
+    das_event(entity, 0x589C_510A, &w)
+}
+
+/// `EventExtinguishSystemNetSync`: seconds that the crew is busy, that are left, and when
+/// the next one is ready.
+pub fn extinguish_sync(entity: EntityId, seconds: [f32; 3], count: i32) -> Vec<u8> {
+    let mut w = Bits::of(&seconds.map(f32::to_le_bytes).concat());
+    w.bytes(&count.to_le_bytes());
+    das_event(entity, 0xCC8B_46CA, &w)
+}
+
+/// `EventAmmoStowageNetSync` with less than 64 timers and places. A place is its kind and
+/// its rounds, or as many as it holds.
+pub fn stowage_sync(
+    entity: EntityId,
+    timers: &[Option<f32>],
+    places: &[Option<(u8, Option<u8>)>],
+) -> Vec<u8> {
+    let mut w = Bits::of(&[2 * timers.len() as u8]);
+    for timer in timers {
+        w.put(u32::from(timer.is_some()), 1);
+        timer.iter().for_each(|t| w.bytes(&t.to_le_bytes()));
+    }
+    w.bytes(&[2 * places.len() as u8]);
+    for place in places {
+        w.put(u32::from(place.is_none()), 1);
+        if let Some((kind, rounds)) = place {
+            w.bytes(&[*kind]);
+            w.put(u32::from(rounds.is_none()), 1);
+            rounds.iter().for_each(|n| w.bytes(&[2 * n]));
+        }
+    }
+    let fields = [leb(w.len), w.bytes].concat();
+    das_event(entity, 0x68E5_3F5D, &Bits::of(&fields))
 }
 
 /// Byte width of each `PlayerStat` (var 39) member, in wire order.

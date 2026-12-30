@@ -23,6 +23,7 @@ mod events;
 mod manifest;
 mod rows;
 mod samples;
+mod states;
 mod value;
 
 use std::cell::Cell;
@@ -78,6 +79,8 @@ pub enum Collection {
     Views,
     /// Targets of sensors and sights.
     SensorTargets,
+    /// Rounds, loading, repairs, replenishment, crew, fires and stowages of vehicles.
+    VehicleStates,
     /// The projectile entities, without their trajectories.
     Projectiles,
     /// The trajectories.
@@ -109,6 +112,7 @@ enum Source {
     Timeline,
     Weapons,
     Projectiles,
+    VehicleStates,
     Mission,
 }
 
@@ -123,6 +127,7 @@ impl Collection {
         Self::TurretAngles,
         Self::Views,
         Self::SensorTargets,
+        Self::VehicleStates,
         Self::Projectiles,
         Self::ProjectileSamples,
         Self::Events,
@@ -147,6 +152,7 @@ impl Collection {
             Self::TurretAngles => "turret_angles",
             Self::Views => "views",
             Self::SensorTargets => "sensor_targets",
+            Self::VehicleStates => "vehicle_states",
             Self::Projectiles => "projectiles",
             Self::ProjectileSamples => "projectile_samples",
             Self::Events => "events",
@@ -164,7 +170,12 @@ impl Collection {
     pub fn is_tabular(self) -> bool {
         !matches!(
             self,
-            Self::Results | Self::Projectiles | Self::Events | Self::Objectives | Self::Captures
+            Self::Results
+                | Self::VehicleStates
+                | Self::Projectiles
+                | Self::Events
+                | Self::Objectives
+                | Self::Captures
         )
     }
 
@@ -177,6 +188,7 @@ impl Collection {
                 | Self::TurretAngles
                 | Self::Views
                 | Self::SensorTargets
+                | Self::VehicleStates
                 | Self::ProjectileSamples
         )
     }
@@ -198,6 +210,7 @@ impl Collection {
             Self::Vehicles => &[S::Events],
             Self::Movement => &[S::Tracks],
             Self::TurretAngles | Self::Views | Self::SensorTargets => &[S::Weapons],
+            Self::VehicleStates => &[S::VehicleStates],
             Self::ProjectileSamples => &[S::Projectiles],
             // Projectiles name events by their number, which all of these determine.
             Self::Projectiles | Self::Events => &[S::Timeline, S::Weapons, S::Projectiles],
@@ -337,6 +350,7 @@ impl ExportOptions {
             max_weapon_observations: limit(Source::Weapons, 40_000_000),
             weapon_records: self.weapon_records(),
             max_projectile_samples: limit(Source::Projectiles, 4_000_000),
+            max_vehicle_states: limit(Source::VehicleStates, 1_000_000),
             max_mission_events: limit(Source::Mission, 200_000),
             ..Options::default()
         }
@@ -618,6 +632,7 @@ impl<'a> Exporter<'a> {
                 _ => !w.records.firings,
             }),
             Source::Projectiles => report.projectiles.is_none(),
+            Source::VehicleStates => report.vehicle_states.is_none(),
             Source::Mission => report.mission.is_none(),
         });
         match missing {
@@ -658,6 +673,8 @@ impl<'a> Exporter<'a> {
         let weapons = report.weapons.as_ref().is_some_and(|w| w.omitted > 0);
         let projectiles = report.projectiles.as_ref();
         let projectiles = projectiles.is_some_and(|p| p.omitted > 0);
+        let recorded = report.vehicle_states.as_ref();
+        let recorded = recorded.is_some_and(|s| s.omitted > 0);
         let mission = report.mission.as_ref().is_some_and(|m| m.omitted > 0);
         let coverage = &report.coverage;
         // Without its description, a vehicle has no type and is not identified.
@@ -686,6 +703,7 @@ impl<'a> Exporter<'a> {
             C::Movement => coverage.omitted_track_points > 0,
             C::TurretAngles => weapons || vehicles,
             C::Views | C::SensorTargets => weapons,
+            C::VehicleStates => recorded,
             C::ProjectileSamples => projectiles,
             C::Projectiles | C::Events => entries || records || weapons || projectiles || vehicles,
             C::Objectives | C::MissionEvents => mission,
@@ -723,6 +741,7 @@ impl<'a> Exporter<'a> {
             C::TurretAngles => self.turret_angles(&mut rows),
             C::Views => self.views(&mut rows),
             C::SensorTargets => self.sensor_targets(&mut rows),
+            C::VehicleStates => self.vehicle_states(&mut rows),
             C::Projectiles => self.projectiles(&mut rows),
             C::ProjectileSamples => self.projectile_samples(&mut rows),
             C::Events => self.events(&mut rows),

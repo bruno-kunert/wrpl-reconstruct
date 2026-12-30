@@ -1,11 +1,11 @@
 # Structured export
 
-`wrpl-export` and the module `wrpl_reconstruct::export` write a reconstruction as files for other tools. The files hold what the library returns and nothing more. What a value means is described in [world state and timeline](reconstruction.md), [weapons and projectiles](combat.md), [player histories](player-history.md) and [mission](mission.md).
+`wrpl-export` and the module `wrpl_reconstruct::export` write a reconstruction as files for other tools. The files hold what the library returns and nothing more. What a value means is described in [world state and timeline](reconstruction.md), [weapons and projectiles](combat.md), [vehicle state](vehicle-state.md), [player histories](player-history.md) and [mission](mission.md).
 
 Both need the feature `export`, which is off by default and adds `serde`, `serde_json` and `csv`.
 
 ```sh
-cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.3.0
+cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.4.0
 wrpl-export OUT_DIR PART.wrpl...                          # players, vehicles, events, mission, results
 wrpl-export --all --csv OUT_DIR PART.wrpl...              # also all observations, tables as CSV
 wrpl-export --only movement,vehicles OUT_DIR PART.wrpl...
@@ -17,7 +17,7 @@ wrpl-export --only sampled_vehicles,sample_times --every 1000 --from 60000 --to 
 In Rust, with the feature in `Cargo.toml`:
 
 ```toml
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.3.0", features = ["export"] }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.4.0", features = ["export"] }
 ```
 
 ```rust
@@ -115,6 +115,7 @@ Flat ones can be CSV. Large ones need `--all` or `--only`.
 | `turret_angles` | A turret slot of a motion record | Flat, large |
 | `views` | Camera and aim of a client. Server recordings only | Flat, large |
 | `sensor_targets` | A target of sensors or sights. Not what the player aims at | Flat, large |
+| `vehicle_states` | A recorded [state of a vehicle](vehicle-state.md), with the first and last packet that had it | Nested, large |
 | `projectiles` | A projectile episode with launcher and launch message | Nested |
 | `projectile_samples` | A sample of a trajectory | Flat, large |
 | `events` | A gameplay record with the players that it concerns | Nested |
@@ -132,6 +133,7 @@ Flat ones can be CSV. Large ones need `--all` or `--only`.
 - `movement`: `carrier` is `aircraft`, `f074` or `f073`. Each is a series of its own. Do not join their points to one path.
 - `turret_angles`: relative to the mount. `direction_*` is the current direction in world axes, computed from the hull of the same record. Only slot 0 of tanks has it, because other mounts are not recorded.
 - `sensor_targets`: `target_gap` says why `target_unit_index` or `target_entity` names no episode.
+- `vehicle_states`: `kind` says what `data` holds. `part_restored`, `repair_end` and `extinguishing_end` are single records. The others are states, recorded from `first` to `last`. After that a state is the latest one until the next row of its kind, for `load` of its weapon and for `replenishment` of its `weapons`, and it can be out of date. No row says that a state is no longer known. That is the case from the `end` of the vehicle in `vehicles` on, so export that too, and from `ended_packet` of the source `vehicle_states` in the manifest on. In `load`, `null` for `rounds` or in `by_set` is no limit. `repair_end` and `extinguishing_end` have `completed`, which is `null` if that is not known. `end` of a `replenishment` is how the countdown went on. In `crew`, `occupant` is `null` for a vacant position, and `regenerating_flag` is often out of date, so use the kind `regenerating`. In `places` of a `stowage`, `null` is an empty place, and an `amount` of `null` is as many as it holds, which is not recorded.
 - `projectile_samples`: `target_*` is the guidance's own estimate of a place and its velocity. It names no vehicle and can be kilometres from every aircraft.
 - `projectiles`: `launch_message.status` is `matched`, `missing`, `ambiguous` or `incomplete` (a record that is left out could fit too), and `launch_message.event` its number in `events`. With `hits_incomplete`, hits can be missing. `turret.basis` is `recorded`, `same_weapon` or `incomplete`.
 - `events`: `kind` says what `data` holds. `players` has the `role` of each player in the record, the `basis` of the [evidence](player-history.md#kinds-of-evidence), the player's `vehicle` in the record and `current_vehicle`, or `current_gap` if there is none. With `unconfirmed`, another account can have taken the slot since a missing part. `repeat_of_packet` names an identical message at the same time, so leave these out when you count. `projectile_incomplete` says that a projectile could be missing. HP ranges in `parts` are inclusive, 65535 is full.

@@ -24,6 +24,7 @@ fn everything(max_retained_bytes: usize) -> Options {
         max_timeline_events: usize::MAX,
         max_weapon_observations: usize::MAX,
         max_projectile_samples: usize::MAX,
+        max_vehicle_states: usize::MAX,
         max_mission_events: usize::MAX,
         max_retained_bytes,
         ..Options::default()
@@ -72,11 +73,22 @@ fn whatever_fills_the_lists_they_share_one_limit() {
         4,
         &ground_state([0; 3], &slots, &[]),
     );
+    let members = [(0, false, -1.0); 4];
     let cases = [
         vec![(Mpi, long[0].clone()), (Mpi, long[1].clone())],
         vec![(Mpi, byte_fields(A, id::UNIT_SINGLE_SHOT, &[1]))],
         vec![(Mpi, view(A, [0.0, 0.0, 1.0]))],
         vec![(Mpi, turrets)],
+        vec![(Mpi, crew(A, 1, &members)), (Mpi, crew(A, 2, &members))],
+        vec![(Ecs, part_restored(A, 1, 1, 1.0))],
+        vec![
+            (Ecs, fire_sync(A, true, &[1, 2, 3])),
+            (Ecs, fire_sync(A, false, &[])),
+        ],
+        vec![
+            (Ecs, stowage_sync(A, &[None], &[None; 40])),
+            (Ecs, stowage_sync(A, &[Some(1.0)], &[None; 40])),
+        ],
         vec![(AircraftSmall, aircraft_at(FORMAT, 7, [1.0; 3]))],
         vec![(Mpi, kill(7, 7))],
         vec![(Mpi, status(A, 0)), (Mpi, status(A, 2))],
@@ -120,6 +132,14 @@ fn whatever_fills_the_lists_they_share_one_limit() {
                     .sum()
             };
             shorter(count(&w), count(whole), w.omitted);
+            let whole = all.vehicle_states.as_ref().unwrap();
+            let s = some.vehicle_states.unwrap();
+            let count = |s: &wrpl_reconstruct::vehicle_state::VehicleStates| {
+                let of = s.vehicles.iter();
+                of.map(|v| v.crew.len() + v.restored.len() + v.fire.len() + v.stowage.len())
+                    .sum()
+            };
+            shorter(count(&s), count(whole), s.omitted);
             let points = |r: &[wrpl_reconstruct::Track]| r.iter().map(|t| t.points.len()).sum();
             shorter(
                 points(&some.tracks),

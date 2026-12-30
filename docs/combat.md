@@ -105,7 +105,7 @@ In a recording with a missing part, every launch link is `Launch::Incomplete`, w
 
 ## The flight of a hit
 
-`HitDetail::flight` and `ClientHitDetail::flight` hold what a hit message says about its projectile. The [WRPL specification](https://github.com/bruno-kunert/wrpl/blob/v0.2.2/docs/format/damage.md) describes the fields. The checks used 63,246 hits.
+`HitDetail::flight` and `ClientHitDetail::flight` hold what a hit message says about its projectile. The [WRPL specification](https://github.com/bruno-kunert/wrpl/blob/v0.2.3/docs/format/damage.md) describes the fields. The checks used 63,246 hits.
 
 | Quantity | Field | Confidence |
 |---|---|---|

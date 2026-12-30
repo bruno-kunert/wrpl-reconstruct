@@ -15,6 +15,7 @@ use crate::mission::{
 use crate::projectiles::{self, ProjectileClass};
 use crate::stats::Stat;
 use crate::timeline::{self, GameplayKind, TimelineIssue, TimelineState};
+use crate::vehicle_state::{ReplenishmentKind, RestoredPart};
 use crate::weapons::{self, Firing, Trigger, View, WeaponNumber, WeaponPosition, WeaponRecords};
 use crate::world::{World, part_change};
 use crate::{
@@ -25,7 +26,13 @@ use crate::{
 /// Reflected variables this crate reads, by object category.
 mod var {
     /// Categories 0 and 1.
+    pub(super) const CREW_LAYOUT: u16 = 2;
     pub(super) const UNIT_STATE: u16 = 22;
+    /// Category 1.
+    pub(super) const HEALING_CREW_PART: u16 = 73;
+    pub(super) const TIME_TO_HEALING_CREW: u16 = 74;
+    /// Category 1, tanks.
+    pub(super) const IS_CREW_REGENERATING: u16 = 193;
     /// Category 14.
     pub(super) const PLAYER_UID: u16 = 2;
     pub(super) const PUBLIC_FLAGS: u16 = 7;
@@ -165,6 +172,9 @@ impl Decoder {
                         }
                         if let Some(projectiles) = &mut world.projectiles {
                             apply_projectile_message(self.format, class, &message, at, projectiles);
+                        }
+                        if world.states.is_some() {
+                            apply_state_message(self.format, class, &message, at, world);
                         }
                     }
                     None => world.issue(Issue::EcsDecode, at),
@@ -477,6 +487,9 @@ impl Decoder {
             {
                 apply_player_vars(self.format, &vars, PlayerSlot(slot), at, timeline);
             }
+            if world.states.is_some() && category != 14 {
+                apply_state_vars(self.format, oid, &vars, at, world);
+            }
             let Some(bits) = vars.get(id) else {
                 continue;
             };
@@ -553,6 +566,12 @@ impl Decoder {
             world.note(Metric::Type2Record);
             if let Some(body) = unit.body {
                 apply_targets(unit.id, &body.targets, Provenance::Observed, at, world);
+                if world.states.is_some() && !body.weapons.is_empty() {
+                    let vehicle = world.unit_episode(unit.id);
+                    if let Some(states) = &mut world.states {
+                        states.aircraft_loads(vehicle, &body.weapons, at);
+                    }
+                }
                 let motion = Motion::Aircraft(AircraftState {
                     position: body.position,
                     orientation: body.orientation,
@@ -964,6 +983,104 @@ fn apply_bullet_or_launch(
     }
 }
 
+/// Messages of [`crate::vehicle_state`]. Other classes are not decoded.
+fn apply_state_message(
+    format: u32,
+    class: u32,
+    message: &ecs::EntityMessage<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    use ecs::message_class::{DAMAGE_PART_RESTORED, DAS_NET_EVENT, REPAIR_SYSTEM_NET_SYNC};
+    if ![DAS_NET_EVENT, REPAIR_SYSTEM_NET_SYNC, DAMAGE_PART_RESTORED].contains(&class) {
+        return;
+    }
+    let vehicle = world.entity_episode(message.entity);
+    let Some(states) = &mut world.states else {
+        return;
+    };
+    match ecs::MessageBody::read_for_format(format, class, &message.body) {
+        Ok(ecs::MessageBody::RepairSystemNetSync(m)) => {
+            states.repair(vehicle, m.remaining_repair_seconds, at);
+        }
+        Ok(ecs::MessageBody::DamagePartRestored(m)) => {
+            let part = RestoredPart {
+                part_id: m.part_id,
+                global_part_id: m.global_part_id,
+                target_relative_hp: m.target_relative_hp,
+            };
+            states.restored(vehicle, part, at);
+        }
+        Ok(ecs::MessageBody::DasNetEvent(event)) => match event.name() {
+            Some("EventAmmoStowageNetSync") => match event.ammo_stowage() {
+                Ok(Some(stowage)) => states.stowage(vehicle, &stowage, at),
+                _ => states.error(),
+            },
+            Some("EventFireSystemNetSync" | "EventExtinguishSystemNetSync") => {
+                use ecs::DasNetSimpleEvent::{ExtinguishSystemNetSync, FireSystemNetSync};
+                match event.simple_event() {
+                    Ok(Some((FireSystemNetSync { is_burning, data }, _))) => {
+                        states.fire(vehicle, is_burning, &data, at);
+                    }
+                    Ok(Some((event @ ExtinguishSystemNetSync { .. }, _))) => {
+                        states.extinguisher(vehicle, &event, at);
+                    }
+                    _ => states.error(),
+                }
+            }
+            _ => {}
+        },
+        _ => states.error(),
+    }
+}
+
+/// Reflected variables of [`crate::vehicle_state`].
+fn apply_state_vars(
+    format: u32,
+    unit: mpi::ObjectId,
+    vars: &ecs::IdFields<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    let category = unit.category();
+    for &(id, bits) in &vars.fields {
+        let replenishment = ReplenishmentKind::of_variable(id);
+        let is_state = match id {
+            var::CREW_LAYOUT => true,
+            var::HEALING_CREW_PART | var::TIME_TO_HEALING_CREW | var::IS_CREW_REGENERATING => {
+                category == 1
+            }
+            // Aircraft have other variables with these IDs.
+            _ => category == 1 && replenishment.is_some(),
+        };
+        if !is_state {
+            continue;
+        }
+        let value = match id {
+            // Only tanks have this ID, so the variables themselves tell the type.
+            var::IS_CREW_REGENERATING => reflection::subclass_unit_type(vars, None)
+                .and_then(|kind| reflection::subclass_var_for_format(format, kind, id)),
+            _ => reflection::object_var_for_format(format, category, id),
+        };
+        let value = value.and_then(|def| def.read(bits));
+        let entity = unit.unit_entity().ok_or(Issue::ReflectionReference);
+        let vehicle = entity.and_then(|e| world.entity_episode(e));
+        let Some(states) = &mut world.states else {
+            return;
+        };
+        match (value, replenishment) {
+            (Some(VarValue::CrewLayout(layout)), _) => states.crew(vehicle, &layout, at),
+            (Some(VarValue::F32(seconds)), Some(kind)) => {
+                states.replenishment(vehicle, kind, seconds, at);
+            }
+            (Some(VarValue::F32(seconds)), None) => states.healing(vehicle, seconds, at),
+            (Some(VarValue::U16(part)), _) => states.healing_part(vehicle, part, at),
+            (Some(VarValue::Bool(is_on)), _) => states.regenerating(vehicle, is_on, at),
+            _ => states.error(),
+        }
+    }
+}
+
 /// Sensor targets of a movement record.
 fn apply_targets(
     index: u16,
@@ -1217,6 +1334,15 @@ fn apply_ground(
             return Ok(());
         };
         world.note(metric);
+        // The loads are outside of the delta, so they need no base.
+        if world.states.is_some()
+            && let Some(loads) = resolved.record.weapon_loads()
+        {
+            let vehicle = world.unit_episode(resolved.record.id);
+            if let Some(states) = &mut world.states {
+                states.turret_loads(vehicle, loads, at);
+            }
+        }
         let (state, provenance) = match &resolved.resolution {
             Resolution::Inline(state) => (*state, Provenance::Observed),
             Resolution::Complete(state) => (state, Provenance::Observed),

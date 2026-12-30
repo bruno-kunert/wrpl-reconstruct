@@ -19,8 +19,8 @@ Usage: wrpl-export [options] [--] OUT_DIR PART.wrpl...
 Writes a new directory with one file per collection and manifest.json.
 Supply all parts of one recording in any order. Times are packet-clock milliseconds.
   --only NAMES     these collections, separated by commas
-  --all            also movement, turret_angles, views, sensor_targets and
-                   projectile_samples, which can be large
+  --all            also movement, turret_angles, views, sensor_targets,
+                   vehicle_states and projectile_samples, which can be large
   --csv            CSV instead of JSON Lines for collections with flat rows
   --at MS          state at this time (repeatable), in the sample files
   --every MS       state at regular times, up to the end of the recording

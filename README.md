@@ -6,7 +6,7 @@ Offline state reconstruction for War Thunder WRPL recordings. One pass over a lo
 
 ## Relationship to WRPL
 
-[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.2.2 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
+[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.2.3 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
 
 Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A separate `wrpl` dependency has other types, even at the same version.
 
@@ -15,17 +15,17 @@ Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A se
 Rust 1.89 or newer is required. The crate is [not on crates.io](docs/publishing.md). Install the CLI from GitHub. `--features export` adds `wrpl-export`:
 
 ```sh
-cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.3.0
+cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.4.0
 ```
 
 Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.3.0" }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.4.0" }
 ```
 
-Version 0.3.0 has small breaking changes. See [migration from 0.2.1](CHANGELOG.md#migration-from-021).
+See [migration from 0.3.0](CHANGELOG.md#migration-from-030).
 
 ## Library
 
@@ -114,6 +114,7 @@ What is not known is an error with the reason, never a default value.
 | Projectiles, trajectories and explosions | `max_projectile_samples` | `Report::projectiles` |
 | Launches and hits with vehicle, weapon and projectile | the three options above | `Report::combat` |
 | Direction, speed and distance from the launch of a hit | `max_timeline_events` | `HitDetail::flight` |
+| Rounds, loading, repairs, replenishment, crew, fires and extinguishers at any time | `max_vehicle_states` | `Report::vehicle_states` |
 | History and statistics of one player over time | `max_timeline_events`, others optional | `Combat::players` |
 | Whether the game marks a player as a bot at a time | `max_timeline_events` | `Player::bot_flag_at` |
 | Tickets, zones, objectives and phases at any time | `max_mission_events` | `Report::mission` |
@@ -123,7 +124,7 @@ What is not known is an error with the reason, never a default value.
 
 Lists with an option that is 0 by default are not built unless requested. Up to the shared limit below, no option changes the output of another, except that the history of the world needs the tracks. Each list ends at its limit and says where. All lists together also end at `max_retained_bytes`, 1 GiB by default. `Report::retained` tells how much was used. See [limits](docs/validation.md#limits-on-input-and-output).
 
-Read what the values mean before using them: [world state and timeline](docs/reconstruction.md), [weapons and projectiles](docs/combat.md), [player histories](docs/player-history.md) and [mission](docs/mission.md). Run `cargo doc --open` for the API reference.
+Read what the values mean before using them: [world state and timeline](docs/reconstruction.md), [weapons and projectiles](docs/combat.md), [vehicle state](docs/vehicle-state.md), [player histories](docs/player-history.md) and [mission](docs/mission.md). Run `cargo doc --open` for the API reference.
 
 ## Try it without a replay
 
@@ -194,6 +195,7 @@ Run them with `cargo run --release --example NAME -- ARGUMENTS`.
 | [`playback`](examples/playback.rs) | `SLOT SECONDS PART...` | The world, one player, missiles in flight and the mission at regular times |
 | [`players_at`](examples/players_at.rs) | `TIME_MS PART...` | Bot flag, aim, camera, gun and recent hits of every player at a time |
 | [`vehicle_track`](examples/vehicle_track.rs) | `INDEX:GENERATION PART...` | Events and recorded movement of one vehicle |
+| [`vehicle_state`](examples/vehicle_state.rs) | `[TIME_MS PART...]` | Rounds, crew, fires and repairs of every vehicle at a time. Without arguments, of a synthetic tank |
 | [`player_timeline`](examples/player_timeline.rs) | `SLOT PART...` | History of the players of one slot |
 | [`combat`](examples/combat.rs) | `PART...` | Guided missiles with launcher, launch message, hits and end |
 | [`mission_timeline`](examples/mission_timeline.rs) | `PART...` | Capture zones, tickets, owners, captures and the result |
@@ -236,6 +238,7 @@ The library was compared with a second reading of the packets in 127 private rec
 - Trajectories exist for guided projectiles, mines and operated bombs only. The target of a missile is an estimated place, never a vehicle.
 - A player history holds what was recorded about the player, not every action. Inputs are not recorded.
 - Only a few recorded messages name a turret slot. Shots are not assigned to slots, and names of weapons and slots need game assets.
+- [Vehicle state](docs/vehicle-state.md) has no crew roles, ammunition names, capacities or ready racks, and no causes of fires and repairs. Client recordings have rounds of tanks and ships only for the recorder's vehicle.
 - Camera and aim exist in server recordings only, and not for every vehicle. They are what the client sent, not what the player saw.
 - The bot flag is the game's mark at a moment, not a property of the account. A person's account can have it at first.
 - The place of a direct hit is the last simulated one before it. The exact place and velocity of an impact and the length of a flight path are not known. See [the flight of a hit](docs/combat.md#the-flight-of-a-hit).
