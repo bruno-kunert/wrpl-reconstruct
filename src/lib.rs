@@ -48,6 +48,7 @@
 //! ```
 
 mod budget;
+mod clock;
 pub mod combat;
 mod decode;
 mod error;
@@ -88,6 +89,7 @@ use wrpl::recording::{
 use wrpl::{Error, PacketType, Result};
 
 use budget::Budget;
+use clock::Clock;
 use world::{Retention, World};
 
 /// Bounds on retained reconstruction state and requested cutoffs. End a literal
@@ -209,12 +211,14 @@ pub enum CutoffStatus {
     NoReplayTime,
     /// The stream ended without a complete ordinary chain at this cutoff.
     IncompleteTail,
-    /// The packet clock decreased, so a single inclusive prefix is not defined.
+    /// The clock goes back over the cutoff, so it is before a packet and also not before
+    /// a later one, and no single prefix is defined ([`Report::regressed_times`]).
     ClockRegression,
     /// Seek entry only: the cutoff precedes the snapshot's packet clock.
     BeforeEntry,
     /// The cutoff lies between the last clock before a missing part and the first
-    /// one after it, or is equal to both ([`Report::part_gaps`]).
+    /// one after it, or on both sides of it because their clocks overlap
+    /// ([`Report::part_gaps`]).
     MissingPart,
     /// [`Report::world_at`], [`Report::vehicle_at`] and [`Report::resolve`] only: the
     /// history was not requested or ended before ([`Options::max_world_changes`]), or
@@ -347,8 +351,7 @@ pub struct Report {
     /// [`Options::max_track_points`] is set. [`Self::world_at`] reads them.
     pub tracks: Vec<Track>,
     history: Option<Box<history::History>>,
-    /// The times over which the clock goes back.
-    regressed: Option<Range<u32>>,
+    clock: Clock,
     /// Gameplay timeline, if [`Options::max_timeline_events`] requested one.
     pub timeline: Option<timeline::Timeline>,
     /// Weapon observations, if [`Options::max_weapon_observations`] requested
@@ -377,24 +380,12 @@ impl std::fmt::Debug for Origin {
 }
 
 impl<T> Cutoff<T> {
-    /// A regressed clock defines no inclusive prefix, so earlier cutoffs lose
-    /// their state too.
-    fn withdraw(&mut self) {
-        if self.status != CutoffStatus::BeforeEntry {
-            self.status = CutoffStatus::ClockRegression;
+    /// Withdraws a state if what came after it leaves its time open.
+    fn judge(&mut self, clock: &Clock) {
+        if let Some(status) = clock.refusal(self.requested_ms) {
+            self.status = status;
             self.state = None;
         }
-    }
-}
-
-/// Withdraws the last cutoff if it has a time that is also after a missing part.
-fn hide<T>(cutoffs: &mut [Cutoff<T>], time: u32) {
-    if let Some(last) = cutoffs.last_mut()
-        && last.requested_ms == time
-        && last.status != CutoffStatus::BeforeEntry
-    {
-        last.status = CutoffStatus::MissingPart;
-        last.state = None;
     }
 }
 
@@ -455,9 +446,23 @@ impl Report {
             .find(|s| s.requested_ms == requested_ms)
     }
 
-    /// Whether a time is before the seek entry, so that nothing was read of it.
-    pub(crate) fn is_before_entry(&self, time: u32) -> bool {
-        matches!(self.entry, Entry::Seek(seek) if seek.time_ms.is_some_and(|first| time < first))
+    /// The times over which the packet clock goes back, in order and apart. Usually
+    /// none. Each is before a packet and also not before a later one, so it names no
+    /// state, and every lookup by time says so. The end of a range is the first time
+    /// after it that the clock does not go back over. Packets always name a state.
+    ///
+    /// Of more than 1,024 ranges, the last one covers all others and the times between
+    /// them.
+    pub fn regressed_times(&self) -> &[Range<u32>] {
+        &self.clock.regressed
+    }
+
+    /// The highest packet clock. The world and vehicle states have no state after it,
+    /// other lookups by time give the last value. The last clock
+    /// ([`Summary::through_ms`] of [`Self::final_state`]) is lower if the recording ends
+    /// after the clock went back.
+    pub fn highest_ms(&self) -> Option<u32> {
+        self.clock.highest_ms
     }
 
     #[cfg(feature = "export")]
@@ -525,25 +530,15 @@ impl Report {
     }
 
     /// The number of packets up to a moment, if the history covers them. Agrees
-    /// with [`prefix`] and [`unlocatable`].
+    /// with the cutoffs of the pass.
     fn prefix_at(&self, at: Moment) -> std::result::Result<(&history::History, u64), CutoffStatus> {
         let history = self.history.as_deref();
         let history = history.ok_or(CutoffStatus::NotRetained)?;
         let packets = match at {
             Moment::Packet(packet) => packet.saturating_add(1).min(history.packets),
             Moment::Time(time) => {
-                if self.is_before_entry(time) {
-                    return Err(CutoffStatus::BeforeEntry);
-                }
-                if history.clock_regressed {
-                    return Err(CutoffStatus::ClockRegression);
-                }
-                let last = self.final_state.summary.through_ms;
-                if last.ok_or(CutoffStatus::NoReplayTime)? < time {
-                    return Err(CutoffStatus::BeyondObservedTime);
-                }
-                if self.part_gaps.iter().any(|gap| at.is_in_gap(gap)) {
-                    return Err(CutoffStatus::MissingPart);
+                if let Some(status) = self.clock.refusal(time) {
+                    return Err(status);
                 }
                 let gap = self.part_gaps.iter().find(|gap| at.is_before(gap));
                 let gap = gap.map(|gap| {
@@ -764,10 +759,7 @@ fn pass<S: PartSource>(
     };
     place.part = Some(anchor.unwrap_or(0));
     let mut clock = None;
-    let mut clock_regressed = false;
-    // The highest clock so far, and the times over which it goes back.
-    let mut highest = 0;
-    let mut regressed = None::<Range<u32>>;
+    let mut whole_clock = Clock::default();
     let mut terminated_part = false;
     let mut part_gaps = Vec::<PartGap>::new();
     // Between a missing part and the first clock after it.
@@ -810,38 +802,28 @@ fn pass<S: PartSource>(
                 if let Some(time) = replay_time(at) {
                     if clock.is_some_and(|last| time < last) {
                         world.issue(Issue::ClockRegression, at);
-                        clock_regressed = true;
                     }
-                    highest = highest.max(time);
-                    if time < highest {
-                        let from = regressed.map_or(time, |times| times.start.min(time));
-                        regressed = Some(from..highest);
-                    }
-                    while !clock_regressed && cutoffs.peek().is_some_and(|&(t, _)| t < time) {
-                        if let Some(cutoff) = cutoffs.next() {
-                            let anchor_ms = entry.and_then(|e| e.time_ms);
-                            let refused = if anchor_ms.is_some_and(|anchor| cutoff.0 < anchor) {
-                                Some(CutoffStatus::BeforeEntry)
-                            } else {
-                                in_gap.then_some(CutoffStatus::MissingPart)
-                            };
-                            if let Some(status) = refused {
-                                unlocatable(cutoff, status, &mut summaries, &mut snapshots);
-                            } else {
-                                prefix(
-                                    cutoff,
-                                    clock,
-                                    &world,
-                                    &mut budget,
-                                    &mut summaries,
-                                    &mut snapshots,
-                                )?;
-                            }
+                    whole_clock.tick(time);
+                    // Those left are not before the highest clock so far.
+                    while let Some(cutoff) = cutoffs.next_if(|&(t, _)| t < time) {
+                        let anchor_ms = entry.and_then(|e| e.time_ms);
+                        let refused = if anchor_ms.is_some_and(|anchor| cutoff.0 < anchor) {
+                            Some(CutoffStatus::BeforeEntry)
+                        } else {
+                            in_gap.then_some(CutoffStatus::MissingPart)
+                        };
+                        if let Some(status) = refused {
+                            unlocatable(cutoff, status, &mut summaries, &mut snapshots);
+                        } else {
+                            prefix(
+                                cutoff,
+                                clock,
+                                &world,
+                                &mut budget,
+                                &mut summaries,
+                                &mut snapshots,
+                            )?;
                         }
-                    }
-                    if in_gap && clock == Some(time) {
-                        hide(&mut summaries, time);
-                        hide(&mut snapshots, time);
                     }
                     clock = Some(time);
                     if let Some(history) = &mut world.history {
@@ -873,9 +855,7 @@ fn pass<S: PartSource>(
                 let successor = next.expected_server_target;
                 let successor = successor.or_else(|| next.from_part.checked_add(1));
                 if successor != Some(next.to_part) {
-                    while !clock_regressed
-                        && let Some(cutoff) = cutoffs.next_if(|&(t, _)| Some(t) <= clock)
-                    {
+                    while let Some(cutoff) = cutoffs.next_if(|&(t, _)| Some(t) <= clock) {
                         prefix(
                             cutoff,
                             clock,
@@ -896,7 +876,7 @@ fn pass<S: PartSource>(
                         next: None,
                         last_ms: clock,
                         next_ms: None,
-                        highest_ms: clock.map(|_| highest),
+                        highest_ms: whole_clock.highest_ms,
                         lowest_ms: None,
                     });
                 }
@@ -911,19 +891,20 @@ fn pass<S: PartSource>(
         capture(reached, clock, &world, &mut budget, &mut boundaries)?;
     };
     place.part = None;
-    if clock_regressed {
-        summaries.iter_mut().for_each(Cutoff::withdraw);
-        snapshots.iter_mut().for_each(Cutoff::withdraw);
+    let final_state = world.snapshot(clock);
+    let mut lowest: Option<u32> = None;
+    for gap in part_gaps.iter_mut().rev() {
+        lowest = lowest.into_iter().chain(gap.lowest_ms).min();
+        gap.lowest_ms = lowest;
     }
+    whole_clock.entered_ms = entry.and_then(|entry| entry.time_ms);
+    whole_clock.gaps = part_gaps.clone().into();
     for cutoff in cutoffs {
-        let status = if clock_regressed {
-            CutoffStatus::ClockRegression
-        } else if clock.is_none() {
-            CutoffStatus::NoReplayTime
-        } else if Some(cutoff.0) > clock {
-            CutoffStatus::BeyondObservedTime
-        } else if !tail_complete(&completion, anchor) {
-            CutoffStatus::IncompleteTail
+        let refusal = whole_clock.refusal(cutoff.0);
+        let incomplete =
+            (!tail_complete(&completion, anchor)).then_some(CutoffStatus::IncompleteTail);
+        if let Some(status) = refusal.or(incomplete) {
+            unlocatable(cutoff, status, &mut summaries, &mut snapshots);
         } else {
             prefix(
                 cutoff,
@@ -933,24 +914,15 @@ fn pass<S: PartSource>(
                 &mut summaries,
                 &mut snapshots,
             )?;
-            continue;
-        };
-        unlocatable(cutoff, status, &mut summaries, &mut snapshots);
+        }
     }
-    let final_state = world.snapshot(clock);
-    let mut lowest: Option<u32> = None;
-    for gap in part_gaps.iter_mut().rev() {
-        lowest = lowest.into_iter().chain(gap.lowest_ms).min();
-        gap.lowest_ms = lowest;
-    }
+    summaries.iter_mut().for_each(|s| s.judge(&whole_clock));
+    snapshots.iter_mut().for_each(|s| s.judge(&whole_clock));
     if let Some(history) = &mut world.history {
         let last = place.last_packet;
         history.out.packets = last.map_or(0, |at| at.stream_packet_index + 1);
-        history.out.clock_regressed = clock_regressed;
     }
-    let entered_ms = entry.and_then(|entry| entry.time_ms);
-    let end_ms = clock.map(|_| highest);
-    let output = world.finish(&part_gaps, regressed.as_ref(), entered_ms, end_ms);
+    let output = world.finish(&whole_clock);
     let retained = Retained {
         bytes: (options.max_retained_bytes - retained.left()) as u64,
         limit: options.max_retained_bytes as u64,
@@ -976,7 +948,7 @@ fn pass<S: PartSource>(
         vehicles: output.vehicles,
         tracks: output.tracks,
         history: output.history,
-        regressed,
+        clock: whole_clock,
         timeline: output.timeline,
         weapons: output.weapons,
         projectiles: output.projectiles,

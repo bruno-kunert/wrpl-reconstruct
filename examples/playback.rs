@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let projectiles = report.projectiles.as_ref().ok_or("requested above")?;
     let mission = report.mission.as_ref().ok_or("requested above")?;
 
-    let last = report.final_state.summary.through_ms.unwrap_or(0);
+    let last = report.highest_ms().unwrap_or(0);
     for time_ms in (0..=last).step_by(every_ms as usize) {
         // One packet for all lookups, so that they show the same moment.
         let resolved = report.resolve(time_ms);

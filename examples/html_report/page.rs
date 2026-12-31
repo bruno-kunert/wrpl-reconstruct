@@ -361,7 +361,7 @@ fn write_overview<S: PartSource>(
     }
     if clock_regressed(report) {
         warnings.push(
-            "The packet clock goes backwards. Times are ambiguous and ages are undefined."
+            "The packet clock goes backwards. The times that it goes back over have no world state, and ages in the final one are undefined."
                 .to_owned(),
         );
     }

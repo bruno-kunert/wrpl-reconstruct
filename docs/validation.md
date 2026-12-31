@@ -45,6 +45,12 @@ Some checks compare records that the game wrote independently of each other:
 - Rounds: the loaded set is the one that loses rounds in all 51,975 shots of weapons of tanks and ships with several sets.
 - Repairs: all 4,776 whose time ran out come with a report of a restored part.
 
+Version 0.5.0 was compared with 0.4.0 on all 127 recordings:
+
+- In the 125 whose clock never goes back, all 31,399,950 lookups by time, one of every kind each 5 s, are the same.
+- In the other two, the clock goes back by 1 and 34 ms while the match loads. 0.4.0 has no world state at any time of them, now only these 35 ms have none. At 9,499 other times, the state is the one that the pass itself takes at the packet.
+- The CLI with `--gameplay` prints the same for all. The export of every collection, with states every 10 s, differs only in the sampled collections and the manifest of these two. The bytes in `reconstruction.retained` differ slightly in most.
+
 Version 0.4.0 changes no output of 0.3.0. For all 127 recordings, the CLI with `--gameplay` prints the same, and the export of every collection that 0.3.0 has is the same, with states every 10 s. One recording lacks its first part and so has no states to compare.
 
 Version 0.3.0 adds the bot flag to the timeline, the totals of the CLI and the HTML report. In 0.2.1, the output of both was the same as in 0.1.0 for all 127 recordings.
@@ -62,6 +68,7 @@ Checks of 0.1.0 on five recordings also covered the world state at 279 times, re
 - 1,000 recordings with randomly damaged clocks and payloads,
 - output limits, the size limit of the HTML page and hostile text in it,
 - states at any time against requested ones, also in random recordings,
+- all lookups by time against a model that tries every cut through the packets, with steps of the clock, packets without one, missing parts, seek entry and limits,
 - vehicle states: reused IDs, missing parts, seek entry, limits, paused and rising countdowns, late ends, numbers that mean nothing and truncated messages,
 - the export: missing values, references between files, truncation, hostile text, failing writers and both formats read with Python.
 

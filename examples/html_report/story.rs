@@ -813,7 +813,7 @@ impl<'a> Story<'a> {
 
     /// The number of holders whose first entry is at or before each time, then
     /// at the end. The last of them for a slot holds it at that time. The clock
-    /// must not go backwards if times are given.
+    /// must not go back over any of the times.
     pub fn holders_at(&self, times_ms: &[u32]) -> Vec<usize> {
         let mut clock = 0;
         let clocks: Vec<u32> = self

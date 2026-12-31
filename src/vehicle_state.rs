@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::ops::Range;
 
 use wrpl::aircraft;
 use wrpl::ecs::{AmmoStowageSlot, AmmoStowageSync, DasNetSimpleEvent, EcsList, ListItem};
@@ -16,8 +15,8 @@ use wrpl::ground_sync::WeaponLoad;
 use wrpl::recording::PacketProvenance;
 use wrpl::reflection::{CrewLayout, CrewMember};
 
-use crate::PartGap;
 use crate::budget::{Budget, map_entry};
+use crate::clock::Clock;
 use crate::state::{Episode, Extent, ExtentGap, Issue, Moment, Observation, Untimed, replay_time};
 use crate::weapons::{TurretSlot, WeaponPosition};
 
@@ -77,9 +76,9 @@ pub enum StateGap {
     Ended,
     /// A part is missing between the vehicle and the moment, or around it.
     MissingPart,
-    /// The time is after the last clock that was read, which can be long before the end
-    /// of the match ([`crate::Report::reached_end`]). A [`Moment::Packet`] beyond the
-    /// last packet gives the last state instead.
+    /// The time is after the highest clock ([`crate::Report::highest_ms`]), which can be
+    /// long before the end of the match ([`crate::Report::reached_end`]). A
+    /// [`Moment::Packet`] beyond the last packet gives the last state instead.
     AfterEnd,
     /// The packet clock does not tell. See [`Moment::Time`].
     Untimed,
@@ -1070,16 +1069,11 @@ impl State {
         self.out.decode_errors += 1;
     }
 
-    pub(crate) fn finish(
-        self,
-        gaps: &[PartGap],
-        regressed: Option<&Range<u32>>,
-        end_ms: Option<u32>,
-    ) -> VehicleStates {
+    pub(crate) fn finish(self, clock: &Clock) -> VehicleStates {
         let ended = self.out.ended;
         let vehicles = self.vehicles.into_values().map(|v| VehicleHistory {
-            extent: Extent::new(v.episode, ended, gaps, regressed),
-            end_ms,
+            extent: Extent::new(v.episode, ended, clock),
+            end_ms: clock.highest_ms,
             ..v
         });
         VehicleStates {

@@ -93,7 +93,6 @@ pub(crate) struct History {
     ended: Option<u64>,
     /// Number of packets, once the recording is walked.
     pub(crate) packets: u64,
-    pub(crate) clock_regressed: bool,
     /// The first packet without a clock, whatever it holds.
     pub(crate) untimed: Option<u64>,
     clocks: Vec<Change<u32>>,
@@ -111,7 +110,6 @@ impl State {
             out: History {
                 ended: None,
                 packets: 0,
-                clock_regressed: false,
                 untimed: None,
                 clocks: Vec::new(),
                 scopes: vec![(0, scope)],
@@ -258,7 +256,7 @@ impl History {
     }
 
     /// The number of packets before the first clock after a time. `None` if no
-    /// later clock is known.
+    /// later clock is known. The clock must not go back over the time.
     pub(crate) fn before_next_clock(&self, time_ms: u32) -> Option<u64> {
         let next = self.clocks.partition_point(|clock| clock.1 <= time_ms);
         self.clocks.get(next).map(|clock| clock.0)

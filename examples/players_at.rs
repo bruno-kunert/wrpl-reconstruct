@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Options::default()
     };
     let report = reconstruct(&recording, options).map_err(|e| e.to_string())?;
-    if report.final_state.summary.through_ms < Some(time_ms) {
+    if report.highest_ms() < Some(time_ms) {
         return Err("the recording ends before this time".into());
     }
     let combat = report.combat();

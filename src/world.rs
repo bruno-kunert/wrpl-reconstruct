@@ -4,7 +4,6 @@
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use wrpl::damage_model::{CompactPart, PartHp};
@@ -13,8 +12,8 @@ use wrpl::mpi::TaggedUnitRef;
 use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{Error, Result};
 
-use crate::PartGap;
 use crate::budget::{Budget, map_entry};
+use crate::clock::Clock;
 use crate::history::{self, History};
 use crate::mission::{self, Mission};
 use crate::projectiles::{self, Projectile, ProjectileClass, ProjectileCreation, Projectiles};
@@ -515,19 +514,11 @@ impl World {
         s
     }
 
-    /// `regressed` are the times over which the clock goes back, `entered_ms` is the
-    /// clock of a seek entry and `end_ms` the highest clock.
-    pub(crate) fn finish(
-        self,
-        gaps: &[PartGap],
-        regressed: Option<&Range<u32>>,
-        entered_ms: Option<u32>,
-        end_ms: Option<u32>,
-    ) -> Output {
+    pub(crate) fn finish(self, clock: &Clock) -> Output {
         Output {
             projectiles: self.projectiles.map(projectiles::State::finish),
-            states: self.states.map(|s| s.finish(gaps, regressed, end_ms)),
-            mission: self.mission.map(|m| m.finish(gaps, entered_ms)),
+            states: self.states.map(|s| s.finish(clock)),
+            mission: self.mission.map(|m| m.finish(clock)),
             events: self.events,
             vehicles: self.vehicles.into_values().collect(),
             tracks: self
@@ -538,7 +529,7 @@ impl World {
             coverage: self.coverage,
             history: self.history.map(|h| h.finish()),
             timeline: self.timeline.map(|t| t.finish()),
-            weapons: self.weapons.map(|w| w.finish(gaps, regressed)),
+            weapons: self.weapons.map(|w| w.finish(clock)),
         }
     }
 

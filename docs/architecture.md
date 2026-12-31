@@ -6,6 +6,7 @@
 | `decode` | Routes packets to `wrpl` decoders and keeps their context across parts |
 | `world` | Rules for episodes, bindings, associations, lifecycle, tracks and damage comparison |
 | `state` | Public state, event, motion and diagnostic types |
+| `clock` | Which times name one state |
 | `history` | Changes of the world, and its state at any moment |
 | `budget` | The memory that all lists share |
 | `timeline` | Gameplay entries, repeats and statistic changes |

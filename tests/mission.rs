@@ -605,14 +605,16 @@ fn a_clock_that_goes_back_has_a_state_by_packet() {
     ];
     let report = run(FORMAT_18C37, packets);
     let of = |at| {
-        let state = mission(&report).team_at(ONE, at).unwrap();
-        state.tickets.unwrap().value
+        let state = mission(&report).team_at(ONE, at)?;
+        Ok(state.tickets.unwrap().value)
     };
-    assert_eq!(of(Moment::Packet(1)), 900);
-    assert_eq!(of(Moment::Packet(2)), 800);
-    // The last packet with a clock up to the time.
-    assert_eq!(of(Moment::Time(450)), 800);
-    assert_eq!(of(Moment::Time(500)), 800);
+    assert_eq!(of(Moment::Packet(1)), Ok(900));
+    assert_eq!(of(Moment::Packet(2)), Ok(800));
+    // From 400 ms up to 500 ms, there could be no tickets yet or 900 or 800.
+    let open = Err(MissionGap::Untimed);
+    let by_time = [399, 400, 499, 500, 600].map(|ms| of(Moment::Time(ms)));
+    let unseen = Err(MissionGap::NotObserved);
+    assert_eq!(by_time, [unseen, open, open, Ok(800), Ok(700)]);
 }
 
 #[test]
@@ -622,12 +624,13 @@ fn a_time_names_one_state_of_all_values() {
         mpi(time, vars)
     };
     let of = |report: &Report, ms| {
-        let state = mission(report).team_at(ONE, Moment::Time(ms)).unwrap();
-        (
+        let state = mission(report).team_at(ONE, Moment::Time(ms))?;
+        Ok((
             state.tickets.map(|t| t.value),
             state.zone_score.map(|z| z.value),
-        )
+        ))
     };
+    let untimed = Err(MissionGap::Untimed);
     // The packet at 400 comes after the one at 500.
     let packets = vec![
         tickets(300, 1, 1000),
@@ -636,14 +639,17 @@ fn a_time_names_one_state_of_all_values() {
         tickets(600, 1, 700),
     ];
     let report = run(FORMAT_18C37, packets);
-    assert_eq!(of(&report, 399), (Some(1000), None));
-    assert_eq!(of(&report, 450), (Some(900), Some(2)));
-    assert_eq!(of(&report, 600), (Some(700), Some(2)));
+    assert_eq!(of(&report, 399), Ok((Some(1000), None)));
+    assert_eq!(of(&report, 450), untimed);
+    assert_eq!(of(&report, 500), Ok((Some(900), Some(2))));
+    assert_eq!(of(&report, 600), Ok((Some(700), Some(2))));
     // A packet of another kind can be the one that goes back.
     let other = mpi(400, vec![0; 4]);
     let report = run(FORMAT_18C37, vec![tickets(500, 1, 900), other]);
-    assert_eq!(of(&report, 400), (Some(900), None));
-    // A change without a clock is known from the next clock on.
+    assert_eq!(of(&report, 400), untimed);
+    assert_eq!(of(&report, 500), Ok((Some(900), None)));
+    // A change without a clock is known from the next clock on, and only leaves its own
+    // subject open before.
     let (kind, _, data) = tickets(0, 1, 800);
     let parts = [
         part(
@@ -664,8 +670,88 @@ fn a_time_names_one_state_of_all_values() {
         ),
     ];
     let report = reconstruct(&open(&parts), options()).unwrap();
-    assert_eq!(of(&report, 99), (Some(900), None));
-    assert_eq!(of(&report, 100), (Some(800), None));
+    assert_eq!(of(&report, 99), untimed);
+    assert_eq!(of(&report, 100), Ok((Some(800), None)));
+    let other = mission(&report).team_at(TWO, Moment::Time(99));
+    assert_eq!(other, Err(MissionGap::NotObserved));
+}
+
+#[test]
+fn a_list_that_ends_without_a_clock_leaves_the_times_before_it_open() {
+    for format in FORMATS {
+        let (kind, _, data) = tickets(0, 1, 800);
+        let head = (PacketType::ReplayHeaderInfo, Some(0), class_sync());
+        let parts = [
+            (0, vec![head, tickets(10, 1, 900), next(1)]),
+            (1, vec![(kind, None, data), tickets(100, 1, 700), end(200)]),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let options = Options {
+            max_mission_events: 1,
+            ..options()
+        };
+        let report = reconstruct(&open(&parts), options).unwrap();
+        // The event that did not fit can be of any subject.
+        for team in [ONE, TWO] {
+            let of = |at| mission(&report).team_at(team, at).map(|_| ());
+            assert_eq!(of(Moment::Time(9)), Err(MissionGap::NotObserved));
+            assert_eq!(of(Moment::Time(99)), Err(MissionGap::Untimed));
+            assert_eq!(of(Moment::Time(100)), Err(MissionGap::Ended));
+        }
+    }
+}
+
+#[test]
+fn a_value_without_a_clock_leaves_only_the_times_around_it_open() {
+    for format in FORMATS {
+        let (kind, _, data) = tickets(0, 1, 800);
+        let head = (PacketType::ReplayHeaderInfo, Some(0), class_sync());
+        let other = |time| mpi(time, vec![0; 4]);
+        let parts = [
+            (
+                0,
+                vec![head, tickets(10, 1, 900), other(15), other(5000), next(1)],
+            ),
+            (1, vec![(kind, None, data), other(5010), end(6000)]),
+        ];
+        let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+        let report = reconstruct(&open(&parts), options()).unwrap();
+        let of = |ms| {
+            let state = mission(&report).team_at(ONE, Moment::Time(ms))?;
+            Ok(state.tickets.unwrap().value)
+        };
+        let found = [12, 4999, 5000, 5009, 5010, 6000].map(of);
+        let untimed = Err(MissionGap::Untimed);
+        assert_eq!(
+            found,
+            [Ok(900), Ok(900), untimed, untimed, Ok(800), Ok(800)]
+        );
+    }
+}
+
+#[test]
+fn an_objective_that_can_be_replaced_already_has_no_state() {
+    for format in FORMATS {
+        let head = (PacketType::ReplayHeaderInfo, Some(0), class_sync());
+        let capture = mpi(10, replicas(&[zone(0, 1, 1, 0, Some((0, 0)))]));
+        let reset = &(5u16 << 11).to_le_bytes();
+        let reset = mpi_to(reset, id::CAPTURE_ZONE_RESET, &[]);
+        let bombing = replicas(&[zone(0, 2, 1, 0, None)]);
+        // A reset without a clock changes no value. Another zone at the index does.
+        for (data, at_50, at_100) in [
+            (reset, Ok(()), Ok(())),
+            (bombing, Err(MissionGap::Untimed), Err(MissionGap::Replaced)),
+        ] {
+            let parts = [
+                (0, vec![head.clone(), capture.clone(), next(1)]),
+                (1, vec![(PacketType::Mpi, None, data), end(100)]),
+            ];
+            let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
+            let report = reconstruct(&open(&parts), options()).unwrap();
+            let of = |ms| mission(&report).objective_at(ZONE, Moment::Time(ms));
+            assert_eq!([50, 100].map(|ms| of(ms).map(|_| ())), [at_50, at_100]);
+        }
+    }
 }
 
 #[test]

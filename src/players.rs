@@ -25,6 +25,7 @@ use wrpl::ecs::EntityId;
 use wrpl::recording::PacketProvenance;
 
 use crate::Report;
+use crate::clock::TimeGap;
 use crate::combat::{Combat, CombatEntry, CombatKind};
 use crate::projectiles::{Projectile, ProjectileExplosion};
 use crate::state::{
@@ -205,6 +206,15 @@ pub enum HistoryGap {
     /// Another account took the slot before the moment ([`Player::replaced`]). Only of
     /// [`Player::bot_flag_at`].
     Replaced,
+}
+
+impl From<TimeGap> for HistoryGap {
+    fn from(gap: TimeGap) -> Self {
+        match gap {
+            TimeGap::MissingPart => Self::MissingPart,
+            TimeGap::Regressed => Self::Untimed,
+        }
+    }
 }
 
 impl From<Untimed> for HistoryGap {
@@ -807,14 +817,7 @@ fn not_observed(report: &Report, at: Moment) -> HistoryGap {
 
 /// Whether the timeline covers a moment.
 fn known_at(report: &Report, at: Moment) -> Result<(), HistoryGap> {
-    if let Moment::Time(time) = at
-        && (report.is_before_entry(time) || report.part_gaps.iter().any(|gap| at.is_in_gap(gap)))
-    {
-        return Err(HistoryGap::MissingPart);
-    }
-    if at.is_ambiguous(report.regressed.as_ref()) {
-        return Err(HistoryGap::Untimed);
-    }
+    report.clock.check(at)?;
     let ended = report.timeline.as_ref().and_then(|t| t.ended);
     // An end without a clock can be before any time.
     match ended.is_some_and(|ended| at.includes(ended).unwrap_or(true)) {
