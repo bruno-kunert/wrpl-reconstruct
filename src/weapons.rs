@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::ops::Range;
 
 use wrpl::aircraft::{Target, TargetMode};
 use wrpl::ecs::EntityId;
@@ -15,14 +14,15 @@ use wrpl::ground_sync::{Rotation, TurretSample, WeaponSlots};
 use wrpl::recording::PacketProvenance;
 use wrpl::weapon::WeaponKey;
 
+use crate::Report;
 use crate::budget::{Budget, map_entry};
+use crate::clock::Clock;
 use crate::combat::{JOINED_BYTES, OmittedLaunches};
 use crate::state::{
     EntityGap, Episode, Extent, ExtentGap, GroundSource, Issue, Moment, Observation, Provenance,
     Untimed,
 };
 use crate::timeline::TargetGap;
-use crate::{PartGap, Report};
 
 /// Number of a weapon in the order in which its vehicle registered them, as
 /// `0xF0B1` names it. The recording joins it to no other name of a weapon.
@@ -157,13 +157,12 @@ impl Report {
     pub fn view_at(&self, vehicle: Episode, at: Moment) -> Result<&Observation<View>, ViewGap> {
         let weapons = self.weapons.as_ref().filter(|w| w.records.views);
         let weapons = weapons.ok_or(ViewGap::NotRequested)?;
-        if self.is_partial() || self.part_gaps.iter().any(|gap| at.is_in_gap(gap)) {
+        if self.is_partial() {
             return Err(ViewGap::MissingPart);
         }
         let Some(known) = weapons.vehicle(vehicle) else {
             // The same limits hold for a vehicle without any observation.
-            let regressed = self.regressed.as_ref();
-            let extent = Extent::new(vehicle, weapons.ended, &self.part_gaps, regressed);
+            let extent = Extent::new(vehicle, weapons.ended, &self.clock);
             extent.known_at(at, None)?;
             return Err(ViewGap::NotObserved);
         };
@@ -600,11 +599,11 @@ impl State {
         self.decode_errors += 1;
     }
 
-    pub(crate) fn finish(self, gaps: &[PartGap], regressed: Option<&Range<u32>>) -> Weapons {
+    pub(crate) fn finish(self, clock: &Clock) -> Weapons {
         let ended = self.ended;
         let vehicles = self.vehicles.into_values();
         let vehicles = vehicles.map(|v| VehicleWeapons {
-            extent: Extent::new(v.episode, ended, gaps, regressed),
+            extent: Extent::new(v.episode, ended, clock),
             ..v
         });
         Weapons {

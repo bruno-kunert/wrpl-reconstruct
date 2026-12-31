@@ -519,7 +519,7 @@ fn a_missing_part_is_in_every_place_that_it_affects() {
 }
 
 #[test]
-fn a_clock_that_goes_back_leaves_packets_in_order_and_no_state() {
+fn a_clock_that_goes_back_leaves_packets_in_order_and_its_times_open() {
     for format in FORMATS {
         let moved = |ms, x| {
             (
@@ -536,17 +536,40 @@ fn a_clock_that_goes_back_leaves_packets_in_order_and_no_state() {
             moved(20, 3.0),
             end(40),
         ];
-        let tables = Tables::new(&server(format, packets), &whole(&[15, 25]));
+        let tables = Tables::new(&server(format, packets), &whole(&[15, 20, 29, 30]));
         // Two samples at one time are two rows.
         assert_eq!(
             tables.get("movement", &["packet", "time_ms", "x"]),
             ["1 30 1.0", "2 20 2.0", "3 20 3.0"]
         );
         assert_eq!(
-            tables.get("sample_times", &["status", "packet"]),
-            ["clock_regression null"; 2]
+            tables.get("sample_times", &["sample_ms", "status", "packet"]),
+            [
+                "15 observed_prefix 0",
+                "20 clock_regression null",
+                "29 clock_regression null",
+                "30 observed_prefix 3"
+            ]
         );
-        assert!(tables.0["sampled_vehicles"].is_empty());
+        // At 30 ms the sample of 30 ms is not the last one any more.
+        assert_eq!(
+            tables.get("sampled_vehicles", &["sample_ms", "x", "age_ms"]),
+            ["15 null null", "30 3.0 10"]
+        );
+        // Regular times go on to the highest clock, also if the last one is lower.
+        let created = (Ecs, Some(10), create(A, true, 7, 3, 0));
+        let packets = vec![created, moved(50, 1.0), end(40)];
+        let mut options = whole(&[]);
+        options.samples.every = std::num::NonZeroU32::new(25);
+        let ends = Tables::new(&server(format, packets), &options);
+        assert_eq!(
+            ends.get("sample_times", &["sample_ms", "status"]),
+            [
+                "0 no_replay_time",
+                "25 observed_prefix",
+                "50 observed_prefix"
+            ]
+        );
     }
 }
 
@@ -1163,6 +1186,7 @@ fn sampled_objectives_are_those_of_single_lookups() {
                     Err(MissionGap::Replaced) => format!("{id} null null replaced"),
                     Err(MissionGap::MissingPart) => format!("{id} null null missing_part"),
                     Err(MissionGap::Ended) => format!("{id} null null ended"),
+                    Err(gap) => panic!("{gap:?}"),
                 });
             }
         }

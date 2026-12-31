@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.0
+
+Better lookups by time where the packet clock goes back. Lookups by packet work as in 0.4.0, and the parser is the same.
+
+### Fixed
+
+Lookups of the mission by time (`match_at`, `team_at`, `objective_at`) could give a value that was not certain, in 0.2.0 to 0.4.0:
+
+- For a time over which the clock goes back, they gave one of several states.
+- Before the next clock after a packet without a clock, they gave the value from before that packet, even if the packet changed it.
+
+Both are now `MissionGap::Untimed`.
+
+With several missing parts before a vehicle, its states gave `StateGap::NotObserved` for a time in an earlier one. It is now `MissingPart`, as in the other lookups.
+
+### Improved
+
+In 0.4.0 these lookups refused more than necessary, but gave no wrong state:
+
+- Snapshots, summaries, `resolve`, `world_at`, `vehicle_at` and the sampled export had no state at any time if the clock went back anywhere. Now only the [times that it goes back over](docs/reconstruction.md#times-over-which-the-clock-goes-back) have none.
+- If the clock went back more than once, lookups of players, camera, aim, turrets and vehicle states also refused the times between the steps.
+- Regular samples of the export go on to the highest clock, not only to the last one.
+
+### Added
+
+- `Report::regressed_times`, the times over which the clock goes back.
+- `Report::highest_ms`, the highest packet clock. Which lookups give a state [after it](docs/reconstruction.md#times-after-the-recording) is as before, and now documented.
+- `MissionGap::Untimed`.
+
+### Changed
+
+- `MissionGap` is `non_exhaustive`.
+- A time in a missing part is `MissionGap::MissingPart`, also if the list of the mission ended before it. It was `Ended`.
+- Requested snapshots after the clock went back count against `max_snapshot_states` as all others. Beyond it, the reconstruction fails.
+- `==` of `Weapons` and `Mission` also compares the clock of the recording.
+- Mission events and vehicles count slightly differently against `max_retained_bytes`. Lists that reach this limit can end at another packet. None of the 127 [recordings](docs/validation.md#recordings) reaches the default.
+
+### Migration from 0.4.0
+
+| 0.4.0 | 0.5.0 |
+|---|---|
+| Exhaustive `match` on `MissionGap` | Add a wildcard arm. It has the new value `Untimed` and is `non_exhaustive` |
+| `CutoffStatus::ClockRegression` for the whole recording | It is only for the times in `Report::regressed_times` |
+| `MissionGap::Ended` for a time in a missing part | `MissionGap::MissingPart` |
+| Snapshots after the clock went back do not count against `max_snapshot_states` | They count. Raise it for many times |
+| `final_state.summary.through_ms` as the end of the time range | `Report::highest_ms` |
+
 ## 0.4.0
 
 ### Added

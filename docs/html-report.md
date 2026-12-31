@@ -45,4 +45,4 @@ Rows combine entries only by recorded keys. These are identical copies, a client
 - A file cut off inside its packets gives an error and no page. So does an unreadable last results section. Results of earlier parts are not read, so damage in them is not reported.
 - Movement plots use raw world axes, not the map grid.
 - Packet times are not verified to share a start with the game's replay clock. Compare intervals.
-- With a clock that goes backwards only the final state is shown.
+- If the clock goes back, the [times that it goes back over](reconstruction.md#times-over-which-the-clock-goes-back) have no world state, and the final state shows no ages.

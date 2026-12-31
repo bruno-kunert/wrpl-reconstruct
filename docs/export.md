@@ -88,7 +88,7 @@ If `events` is `truncated`, the numbers in `event` depend on the limit.
 ## Time and order
 
 - `packet` counts the packets of the visited parts in their order from 0. It is the key for "before" and "after". `part` is the number of the file.
-- `time_ms` is the packet clock in milliseconds, `null` for a packet without one. Many packets have the same time, and it can go back in a damaged recording.
+- `time_ms` is the packet clock in milliseconds, `null` for a packet without one. Many packets have the same time, and it can go back. Rows stay in the order of the packets.
 - `mission_seconds`, `seconds`, `measured_seconds` and `tick` are clocks of the messages.
 - Events, mission events and captures are in packet order. `statistics` is grouped by player and statistic, the others by vehicle, player or projectile, and within a group rows are in packet order. The sampled collections are grouped by requested time, and their rows for one time are not in packet order.
 
@@ -147,7 +147,7 @@ Flat ones can be CSV. Large ones need `--all` or `--only`.
 - `sample_ms` is the requested time. `packet` and `time_ms` are those of the record that supplied the value, and `age_ms` is the time between. Nothing is interpolated. A shorter interval repeats records and adds no information. For all recorded samples, use `movement`.
 - In `sampled_players`, `packet`, `time_ms` and `age_ms` belong to `reference`, not to `bot_flag`. The `bot_flag` events have the packets of the flag. `player_gap` says why the account is not known.
 - In `sampled_vehicles`, they belong to the motion. The state has `state_packet` and `state_age_ms`.
-- `sample_times` has a row for every requested time, the others only where a state exists. `status` is a [`CutoffStatus`](reconstruction.md#states-at-any-time). `observed_prefix` is exact. `includes_untimed_packets` has a state that can contain later records. Without a state it is `no_replay_time` (before the first clock), `beyond_observed_time`, `missing_part`, `clock_regression`, `incomplete_tail` or `not_retained`. A report of `reconstruct_from_seek` also has `before_entry`, for times before the entry. `packet` is the last packet up to the time and `through_ms` the last clock.
+- `sample_times` has a row for every requested time, the others only where a state exists. `status` is a [`CutoffStatus`](reconstruction.md#states-at-any-time). `observed_prefix` is exact. `includes_untimed_packets` has a state that can contain later records. Without a state it is `no_replay_time` (before the first clock), `beyond_observed_time`, `missing_part`, `clock_regression`, `incomplete_tail` or `not_retained`. A report of `reconstruct_from_seek` also has `before_entry`, for times before the entry. `packet` is the last packet up to the time and `through_ms` the last clock. `clock_regression` is only for the [times over which the clock goes back](reconstruction.md#times-over-which-the-clock-goes-back).
 - With `scope` = `since_missing_part`, the state holds only what was recorded since `scope_part`.
 - `gap` in `sampled_players` and `sampled_mission` says why a value is not known. In a row of `sampled_mission` with the `kind` `owner` or `capturing`, a `value` of `null` is a recorded "no team".
 - At most 100,000 times.

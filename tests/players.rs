@@ -13,7 +13,8 @@ use wrpl_reconstruct::players::{
 use wrpl_reconstruct::stats::Stat;
 use wrpl_reconstruct::weapons::ViewGap;
 use wrpl_reconstruct::{
-    Moment, Options, PlayerSlot, Report, UnitState, reconstruct, reconstruct_from_seek,
+    CutoffStatus, Moment, Options, PlayerSlot, Report, StateScope, UnitState, reconstruct,
+    reconstruct_from_seek,
 };
 
 mod support;
@@ -1791,7 +1792,15 @@ fn a_time_on_both_sides_of_any_missing_part_names_no_state() {
         assert_eq!(at(Moment::Packet(gap(1) - 1)), between);
         let state = lives[1].states[0].at.stream_packet_index;
         assert_eq!(at(Moment::Packet(state + 1)), known(2));
-        let snapshots = report.snapshots.iter();
-        assert!(snapshots.clone().all(|cutoff| cutoff.state.is_none()));
+        let [open, known] = &report.snapshots[..] else {
+            panic!("two snapshots");
+        };
+        assert_eq!(open.status, CutoffStatus::MissingPart, "{clocks:?}");
+        assert!(open.state.is_none());
+        let world = known.state.as_ref().unwrap();
+        let scope = StateScope::SinceMissingPart { part: 7 };
+        assert_eq!(world.summary.scope, scope);
+        let live: Vec<_> = world.entities.iter().map(|e| e.episode).collect();
+        assert_eq!(live, [lives[1].episode]);
     }
 }

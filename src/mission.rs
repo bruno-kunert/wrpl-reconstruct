@@ -21,9 +21,10 @@ use wrpl::recording::PacketProvenance;
 use wrpl::reflection::ObjectiveStatus;
 
 use crate::budget::{Budget, map_entry};
+use crate::clock::{Clock, TimeGap};
 use crate::combat::JOINED_BYTES;
 use crate::players::{PlayerId, Players};
-use crate::state::{Moment, Observation, Provenance};
+use crate::state::{Moment, Observation, Provenance, replay_time};
 use crate::stats::{FinalResults, ResultStatus, Stat};
 use crate::timeline::GameplayKind;
 use crate::{PartGap, Report};
@@ -61,15 +62,16 @@ pub struct Mission {
     pub ended: Option<PacketProvenance>,
     /// Records and variables that did not decode or have no known meaning.
     pub decode_errors: u64,
-    gaps: Vec<PartGap>,
-    /// The clock of a seek entry.
-    entered_ms: Option<u32>,
+    clock: Clock,
     /// How many of the events and the end of the list have a clock in or after
     /// their packet.
     clocked: usize,
     /// The first event that belongs to a clock, and that clock: the lowest one
     /// in or after the event's packet. Both increase.
     clocks: Vec<(usize, u32)>,
+    /// The first event of each run without a clock, and the highest clock before it. The
+    /// end of the list counts as one more event.
+    untimed: Vec<(usize, Option<u32>)>,
 }
 
 /// What the header of the first part says about the mission.
@@ -393,6 +395,7 @@ impl ZoneFlags {
 
 /// Why a state is not known at a [`Moment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MissionGap {
     /// Nothing was recorded about the subject so far, or since the last missing part or
     /// the seek entry.
@@ -405,6 +408,19 @@ pub enum MissionGap {
     MissingPart,
     /// Another definition took over the objective's index.
     Replaced,
+    /// The packet clock does not tell, because it goes back over the time, or because a
+    /// packet without one can have changed the value before it. A lookup by packet has no
+    /// such gap.
+    Untimed,
+}
+
+impl From<TimeGap> for MissionGap {
+    fn from(gap: TimeGap) -> Self {
+        match gap {
+            TimeGap::MissingPart => Self::MissingPart,
+            TimeGap::Regressed => Self::Untimed,
+        }
+    }
 }
 
 /// The latest recorded values of a team, each with its packet and age
@@ -491,11 +507,13 @@ impl Mission {
     }
 
     pub fn match_at(&self, at: Moment) -> Result<MatchState, MissionGap> {
+        use MissionEvent::{Session, TimeLeft};
+        let known = self.known(at, |e| matches!(e, Session(_) | TimeLeft(_)))?;
         let mut state = MatchState::default();
-        for e in &self.events[self.known(at)?] {
+        for e in &self.events[known] {
             match e.value {
-                MissionEvent::Session(c) => state.phase = Some(e.map(|_| c.after)),
-                MissionEvent::TimeLeft(c) => state.time_left = Some(e.map(|_| c.after)),
+                Session(c) => state.phase = Some(e.map(|_| c.after)),
+                TimeLeft(c) => state.time_left = Some(e.map(|_| c.after)),
                 _ => {}
             }
         }
@@ -507,7 +525,8 @@ impl Mission {
 
     pub fn team_at(&self, team: Team, at: Moment) -> Result<TeamState, MissionGap> {
         let mut state = TeamState::default();
-        let events = self.events[self.known(at)?].iter();
+        let known = self.known(at, |e| e.team() == Some(team))?;
+        let events = self.events[known].iter();
         for e in events.filter(|e| e.value.team() == Some(team)) {
             match e.value {
                 MissionEvent::Tickets(_, c) => state.tickets = Some(e.map(|_| c.after)),
@@ -523,7 +542,15 @@ impl Mission {
     }
 
     pub fn objective_at(&self, id: ObjectiveId, at: Moment) -> Result<ObjectiveState, MissionGap> {
-        let known = self.known(at)?;
+        let next = ObjectiveId {
+            occurrence: id.occurrence.saturating_add(1),
+            ..id
+        };
+        let known = self.known(at, |e| match e {
+            // These change no value.
+            MissionEvent::AreaChanged(_) | MissionEvent::ZoneReset(_) => false,
+            e => e.objective() == Some(id),
+        })?;
         let events = &self.events[known.clone()];
         let defines = |events: &[Observation<MissionEvent>], id| {
             let mut events = events.iter();
@@ -535,13 +562,10 @@ impl Mission {
                 false => MissionGap::NotObserved,
             });
         }
-        let next = ObjectiveId {
-            occurrence: id.occurrence.saturating_add(1),
-            ..id
-        };
         if defines(events, next) {
             return Err(MissionGap::Replaced);
         }
+        self.known(at, |e| *e == MissionEvent::Defined(next))?;
         let mut state = ObjectiveState::default();
         for e in events.iter().filter(|e| e.value.objective() == Some(id)) {
             state.apply(e);
@@ -556,7 +580,7 @@ impl Mission {
         &self,
         at: Moment,
     ) -> Result<Vec<Result<ObjectiveState, MissionGap>>, MissionGap> {
-        let known = self.known(at)?;
+        let known = self.known(at, |e| e.objective().is_some())?;
         let places = self.objectives.iter().zip(0..).map(|(o, i)| (o.id, i));
         let places: BTreeMap<ObjectiveId, usize> = places.collect();
         let mut states: Vec<Result<ObjectiveState, _>> =
@@ -586,13 +610,15 @@ impl Mission {
         Ok(states)
     }
 
-    /// The places of the events up to a moment, from the last missing part on.
-    fn known(&self, at: Moment) -> Result<Range<usize>, MissionGap> {
-        if let (Moment::Time(ms), Some(entered)) = (at, self.entered_ms)
-            && ms < entered
-        {
-            return Err(MissionGap::MissingPart);
-        }
+    /// The places of the events up to a moment, from the last missing part on. An event of
+    /// the subject in a packet without a clock leaves the times from the clock before it to
+    /// the next one open.
+    fn known(
+        &self,
+        at: Moment,
+        is_of_subject: impl Fn(&MissionEvent) -> bool,
+    ) -> Result<Range<usize>, MissionGap> {
+        self.clock.check(at)?;
         let before = |packet: u64| {
             let events = &self.events;
             events.partition_point(|e| e.at.stream_packet_index < packet)
@@ -612,24 +638,32 @@ impl Mission {
         if ended {
             return Err(MissionGap::Ended);
         }
-        for gap in self.gaps.iter().rev() {
-            let next = gap.next.map(|next| next.stream_packet_index);
-            let resumed = match at {
-                Moment::Packet(packet) => next.is_some_and(|next| next <= packet),
-                Moment::Time(ms) => {
-                    // The clock can go back below the first one after the gap.
-                    gap.lowest_ms.is_some_and(|next| next <= ms)
-                        || next.is_some_and(|next| before(next) < end)
-                }
-            };
-            if at.is_in_gap(gap) {
-                return Err(MissionGap::MissingPart);
-            }
-            if let (true, Some(next)) = (resumed, next) {
-                return Ok(before(next).min(end)..end);
+        // Not in a missing part, so before or after each.
+        let gaps = &self.clock.gaps;
+        let passed = gaps.partition_point(|gap| !at.is_before(gap));
+        let next = |gap: &PartGap| gap.next.map(|next| next.stream_packet_index);
+        if let Moment::Time(ms) = at
+            && let Ok(run) = self.untimed.binary_search_by_key(&end, |run| run.0)
+            && self.untimed[run].1 <= Some(ms)
+        {
+            // Nothing after a missing part is from before it.
+            let until = gaps.get(passed).and_then(next);
+            let next_run = self.untimed.get(run + 1).map(|run| run.0);
+            let last = next_run.unwrap_or(self.events.len());
+            let last = until.map_or(last, |until| last.min(before(until)));
+            let run = self.events[end..last].iter();
+            let mut run = run.take_while(|e| e.time_ms().is_none());
+            let ends = self.ended.filter(|_| next_run.is_none());
+            let ends = ends.is_some_and(|at| {
+                let is_before = until.is_none_or(|until| at.stream_packet_index < until);
+                is_before && replay_time(at).is_none()
+            });
+            if ends || run.any(|e| is_of_subject(&e.value)) {
+                return Err(MissionGap::Untimed);
             }
         }
-        Ok(0..end)
+        let start = passed.checked_sub(1).and_then(|i| next(&gaps[i]));
+        Ok(start.map_or(0, before).min(end)..end)
     }
 }
 
@@ -860,6 +894,8 @@ struct TeamLatest {
 #[derive(Debug)]
 pub(crate) struct State {
     out: Mission,
+    /// The highest clock so far.
+    highest_ms: Option<u32>,
     /// The objective at each index, as a place in `out.objectives`.
     live: BTreeMap<(ObjectiveClass, u16), usize>,
     /// How many objectives an index had.
@@ -877,8 +913,10 @@ pub(crate) struct State {
 }
 
 /// An event with its clock and its place in the joins.
-const EVENT_BYTES: usize =
-    2 * size_of::<Observation<MissionEvent>>() + size_of::<(usize, u32)>() + JOINED_BYTES;
+const EVENT_BYTES: usize = 2 * size_of::<Observation<MissionEvent>>()
+    + size_of::<(usize, u32)>()
+    + size_of::<(usize, Option<u32>)>()
+    + JOINED_BYTES;
 /// An objective without its name, with what is kept by its place and index.
 const OBJECTIVE_BYTES: usize = 2 * (size_of::<Objective>() + size_of::<Latest>())
     + map_entry::<(ObjectiveClass, u16), usize>()
@@ -920,11 +958,12 @@ impl State {
                 omitted: 0,
                 ended: None,
                 decode_errors: 0,
-                gaps: Vec::new(),
-                entered_ms: None,
+                clock: Clock::default(),
                 clocked: 0,
                 clocks: Vec::new(),
+                untimed: Vec::new(),
             },
+            highest_ms: None,
             live: BTreeMap::new(),
             occurrences: BTreeMap::new(),
             latest: Vec::new(),
@@ -988,6 +1027,8 @@ impl State {
     /// The clock of a packet, after its events. An event belongs to the lowest
     /// clock in or after its packet, because from then on it is known.
     pub(crate) fn tick(&mut self, ms: u32) {
+        self.note_untimed();
+        self.highest_ms = self.highest_ms.max(Some(ms));
         let out = &mut self.out;
         let mut first = out.clocked;
         while let Some(&(start, clock)) = out.clocks.last()
@@ -999,6 +1040,17 @@ impl State {
         out.clocked = out.events.len() + usize::from(out.ended.is_some());
         if first < out.clocked && out.clocks.last().is_none_or(|last| last.1 != ms) {
             out.clocks.push((first, ms));
+        }
+    }
+
+    /// Keeps where a run of events without a clock begins that came since the last one.
+    fn note_untimed(&mut self) {
+        let out = &mut self.out;
+        let first = out.events.get(out.clocked).map(|e| e.at);
+        let is_new = out.clocked <= out.events.len();
+        let first = first.or(out.ended.filter(|_| is_new));
+        if first.is_some_and(|at| replay_time(at).is_none()) {
+            out.untimed.push((out.clocked, self.highest_ms));
         }
     }
 
@@ -1211,10 +1263,10 @@ impl State {
         }
     }
 
-    pub(crate) fn finish(self, gaps: &[PartGap], entered_ms: Option<u32>) -> Mission {
+    pub(crate) fn finish(mut self, clock: &Clock) -> Mission {
+        self.note_untimed();
         Mission {
-            gaps: gaps.to_vec(),
-            entered_ms,
+            clock: clock.clone(),
             ..self.out
         }
     }

@@ -14,7 +14,7 @@ This page defines what the reported values mean. The wire format itself is descr
 
 Times are packet-clock milliseconds. Packets without a clock are marked, not placed at zero. A cutoff includes every packet at that time.
 
-`CutoffStatus` tells whether a requested time could be located. A time beyond the end, an incomplete tail or a clock that goes backwards gives no state. `Observation::freshness` separates a value recorded at the cutoff from a last known one and gives its age.
+`CutoffStatus` tells whether a requested time could be located. A time beyond the end, in an incomplete tail or [over which the clock goes back](#times-over-which-the-clock-goes-back) gives no state. `Observation::freshness` separates a value recorded at the cutoff from a last known one and gives its age.
 
 ## States at any time
 
@@ -32,6 +32,39 @@ Times are packet-clock milliseconds. Packets without a clock are marked, not pla
 - `world_at` puts a state together for each call, in 40 to 400 µs in ten recordings. `vehicle_at` takes less than 1 µs.
 
 [`playback`](../examples/playback.rs) is a complete example.
+
+### Times over which the clock goes back
+
+A time names a state if one cut through the packets has every clock up to the time before it and every later one after it. Packets are never sorted by their clock.
+
+```text
+packet   0   1   2   3   4   5
+clock   10  30  20  25  40  50
+```
+
+At 25 ms, packets 0, 2 and 3 are past, but not packet 1 between them. No cut exists from 20 to 29 ms. From 30 ms on, there is one again for each time.
+
+- `Report::regressed_times` gives these ranges, here `20..30`. It is usually empty. The end of a range is the first time after it that the clock does not go back over.
+- Every lookup by time refuses the same times: snapshots and summaries, `resolve`, `world_at` and `vehicle_at` with `CutoffStatus::ClockRegression`, the lookups of players, statistics, camera, aim, vehicle states and the mission with `Untimed`, and `VehicleWeapons::at` with `None`.
+- Other reasons come first: `BeforeEntry` or `MissingPart` before a [seek entry](#seek-entry), and `MissingPart` in a [missing part](#missing-parts-in-the-middle) or on both sides of it.
+- A lookup by packet always names one state. To play a recording, resolve each time once and pass the packet on. In a range, keep the last resolved packet or go on at the end of the range.
+- Of more than 1,024 ranges, the last one covers all others and the times between them. This only refuses more.
+
+A packet without a clock can also leave a time open. `resolve`, `world_at` and snapshots include such packets before the next clock, and `resolve` and snapshots say so. The mission is `Untimed` between the clocks around the packet if it holds a value of the same subject. Lookups of players, camera, aim and vehicle states are `Untimed`, and turrets `None`, while the next value in their list has no clock. This can be longer than necessary.
+
+### Times after the recording
+
+`Report::highest_ms` is the highest clock. If the recording ends after the clock went back, `Summary::through_ms` of the final state is lower.
+
+| Lookup by time | After the highest clock |
+|---|---|
+| Snapshots, summaries, `resolve`, `world_at`, `vehicle_at`, sampled export | `CutoffStatus::BeyondObservedTime` |
+| Vehicle states | `StateGap::AfterEnd` |
+| Players, statistics, bot flag, camera, aim, turrets and mission | The last recorded value |
+
+Other reasons for a gap stay the same after it, such as a removed vehicle, a replaced account, a list that ended, a missing part or a packet without a clock. If the recording ends without its end marker, the first group has no state from the highest clock on (`IncompleteTail` at that clock), while the others give the last value.
+
+Use `resolve` to tell a time after the recording from one in it.
 
 ## Identity
 
@@ -134,10 +167,10 @@ Use the final statistics for scores and player deaths. No count gives a complete
 | Part 0 is missing | The pass visits no part and the state is empty. |
 | A file is cut off inside its packets | There is no report. If the header places results beyond the end of the file, `Recording::from_paths` already fails, and the CLI names the input by its position. Otherwise the pass fails, and `RecordingError` names the part and the last packet read. Leave the damaged last part out to get the state before it. |
 | A file is cut off inside its results | The state is complete. If no later visited part has a results section, `Report::final_results` fails and the CLI exits with status 3. Otherwise the damage is not reported. |
-| The packet clock goes backwards | The final state remains. States at requested times are withdrawn. |
+| The packet clock goes back | [The times that it goes back over](#times-over-which-the-clock-goes-back) have no state. All others and the final state remain. |
 | A payload does not decode | It is counted as an issue. The pass continues. |
 
-`Report::is_clean` is false for a missing part and for a clock that goes backwards. It ignores payloads that do not decode, and the CLI still exits with status 0 for them. Check `Coverage::issues` and `Timeline::issues`.
+`Report::is_clean` is false for a missing part and for a clock that goes back. It ignores payloads that do not decode, and the CLI still exits with status 0 for them. Check `Coverage::issues` and `Timeline::issues`.
 
 `RecordingError::is_truncated` tells that data ended before a recorded length. A damaged length in a complete file looks the same.
 

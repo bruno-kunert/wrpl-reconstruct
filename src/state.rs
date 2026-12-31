@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::PartGap;
+use crate::clock::{Clock, TimeGap};
 use wrpl::ecs::EntityId;
 use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{aircraft, ground_sync};
@@ -26,15 +27,16 @@ pub enum Provenance {
     Reconstructed,
 }
 
-/// A moment of a recording, for lookups of a state. If the packet clock goes
-/// backwards, only a packet names one state.
+/// A moment of a recording, for lookups of a state. If the packet clock goes back over
+/// a time ([`crate::Report::regressed_times`]), only a packet names one state then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
     /// After this packet.
     Packet(u64),
     /// After the last packet with a clock up to this time in milliseconds. A
-    /// change in a packet without a clock can leave the value open. The mission
-    /// counts it from the next clock on, and [`crate::Report::world_at`] includes it.
+    /// change in a packet without a clock can leave the value open.
+    /// [`crate::Report::world_at`] includes it, and the mission knows it from the next
+    /// clock on.
     /// [`crate::Report::resolve`] gives one packet for all lookups.
     Time(u32),
 }
@@ -53,11 +55,12 @@ impl Moment {
 
     /// Whether the clock goes back over this time, so that it is before some packets and
     /// also after them.
-    pub(crate) fn is_ambiguous(self, regressed: Option<&Range<u32>>) -> bool {
-        match self {
-            Self::Packet(_) => false,
-            Self::Time(time) => regressed.is_some_and(|times| times.contains(&time)),
-        }
+    pub(crate) fn is_regressed(self, ranges: &[Range<u32>]) -> bool {
+        let Self::Time(time) = self else {
+            return false;
+        };
+        let next = ranges.partition_point(|times| times.end <= time);
+        ranges.get(next).is_some_and(|times| times.start <= time)
     }
 
     /// The last of some values in packet order up to this moment. A value without
@@ -107,10 +110,7 @@ impl Moment {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Extent {
     ended: Option<PacketProvenance>,
-    /// The times over which the clock goes back.
-    regressed: Option<Range<u32>>,
-    /// The last missing part before the creation.
-    entered: Option<PartGap>,
+    clock: Clock,
     /// The first missing part since the creation.
     lost: Option<PartGap>,
 }
@@ -124,6 +124,15 @@ pub(crate) enum ExtentGap {
     Ended,
 }
 
+impl From<TimeGap> for ExtentGap {
+    fn from(gap: TimeGap) -> Self {
+        match gap {
+            TimeGap::MissingPart => Self::MissingPart,
+            TimeGap::Regressed => Self::Untimed,
+        }
+    }
+}
+
 impl From<Untimed> for ExtentGap {
     fn from(_: Untimed) -> Self {
         Self::Untimed
@@ -131,19 +140,15 @@ impl From<Untimed> for ExtentGap {
 }
 
 impl Extent {
-    pub(crate) fn new(
-        episode: Episode,
-        ended: Option<PacketProvenance>,
-        gaps: &[PartGap],
-        regressed: Option<&Range<u32>>,
-    ) -> Self {
+    pub(crate) fn new(episode: Episode, ended: Option<PacketProvenance>, clock: &Clock) -> Self {
         let after = |at: PacketProvenance| at.stream_packet_index <= episode.first_packet;
-        let first = gaps.partition_point(|gap| gap.next.is_some_and(after));
+        let first = clock
+            .gaps
+            .partition_point(|gap| gap.next.is_some_and(after));
         Self {
             ended,
-            regressed: regressed.cloned(),
-            entered: first.checked_sub(1).map(|last| gaps[last]),
-            lost: gaps.get(first).copied(),
+            clock: clock.clone(),
+            lost: clock.gaps.get(first).copied(),
         }
     }
 
@@ -153,14 +158,10 @@ impl Extent {
         at: Moment,
         removed: Option<PacketProvenance>,
     ) -> Result<(), ExtentGap> {
-        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap))
-            || self.entered.is_some_and(|gap| at.is_in_gap(&gap));
-        if is_lost {
+        if self.lost.is_some_and(|gap| !at.is_before(&gap)) {
             return Err(ExtentGap::MissingPart);
         }
-        if at.is_ambiguous(self.regressed.as_ref()) {
-            return Err(ExtentGap::Untimed);
-        }
+        self.clock.check(at)?;
         for (last, gap) in [
             (removed, ExtentGap::Removed),
             (self.ended, ExtentGap::Ended),
@@ -801,6 +802,8 @@ pub enum StateScope {
 pub struct Summary {
     /// Counts below cover only this scope.
     pub scope: StateScope,
+    /// The last packet clock read. If the clock went back before, an earlier one can be
+    /// higher.
     pub through_ms: Option<u32>,
     pub live_entities: usize,
     pub live_vehicles: usize,

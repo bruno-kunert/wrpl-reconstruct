@@ -75,5 +75,6 @@ The game's own message with the result is not recorded. `Outcome` holds the reco
 - A state before the first record is `MissionGap::NotObserved`, and one after the end of the list `MissionGap::Ended`.
 - A time in a [missing part](reconstruction.md#missing-parts-in-the-middle) or before a seek entry has no state. The first values after it have no `before`, and objectives get the next `occurrence`.
 - If another definition takes over an index, the state of the old objective is `MissionGap::Replaced`.
+- A time [over which the clock goes back](reconstruction.md#times-over-which-the-clock-goes-back) is `MissionGap::Untimed`. So is one between the clocks around a packet without a clock, if the packet holds a value of the same team, objective or the match. A lookup by packet has no such gap.
 - `Mission::unresolved` counts values of objectives whose definition was not recorded yet.
 - Mission units are vehicles without an owner in `Report::vehicles`. No record joins one to an objective.

@@ -260,7 +260,7 @@ pub enum Format {
 pub struct Samples {
     /// Single times in packet-clock milliseconds.
     pub at: Vec<u32>,
-    /// Regular times from `from` on, to `to` or else the last clock.
+    /// Regular times from `from` on, to `to` or else the highest clock.
     pub every: Option<NonZeroU32>,
     pub from: u32,
     pub to: Option<u32>,
@@ -526,7 +526,7 @@ impl<'a> Exporter<'a> {
         if report.origin != Origin(recording.identity()) {
             return Err(ExportError::OtherRecording);
         }
-        let last = report.final_state.summary.through_ms;
+        let last = report.highest_ms();
         let mut this = Self {
             report,
             combat,

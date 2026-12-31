@@ -725,15 +725,18 @@ fn track_filters_id_reuse_and_unlocatable_snapshots() {
         [2.0, 0.0, 0.0]
     );
 
-    // A clock regression withdraws every located snapshot.
+    // A clock that goes back from 5 to 2 ms withdraws the snapshot at 2 ms, which was
+    // taken before. The one at 5 ms has what followed.
     let regressed =
-        run([base.clone(), vec![(Ecs, Some(4), destroy(other)), end(5)]].concat()).unwrap();
-    assert!(
-        regressed
-            .snapshots
-            .iter()
-            .all(|s| { s.status == CutoffStatus::ClockRegression && s.state.is_none() })
+        run([base.clone(), vec![(Ecs, Some(2), destroy(other)), end(5)]].concat()).unwrap();
+    let at2 = regressed.snapshot(2).unwrap();
+    assert_eq!(
+        (at2.status, at2.state.is_none()),
+        (CutoffStatus::ClockRegression, true)
     );
+    let at5 = regressed.snapshot(5).unwrap().state.as_ref().unwrap();
+    assert!(at5.entity(other).is_none() && at5.entity(kept).is_some());
+    assert_eq!(regressed.regressed_times(), std::slice::from_ref(&(2..5)));
     // A stream that ends without its continuation has an incomplete tail.
     let incomplete = run([base.clone(), vec![next(1)]].concat()).unwrap();
     let at5 = incomplete.snapshot(5).unwrap();
@@ -1001,10 +1004,20 @@ fn reports_incomplete_and_regressing_clocks_without_extrapolation() {
         1,
     )
     .unwrap();
-    assert!(
-        r.summaries
-            .iter()
-            .all(|s| s.status == CutoffStatus::ClockRegression && s.state.is_none())
+    // Nothing is before 10 ms, 10 ms is before one packet and after another, and at 20 ms
+    // all are past.
+    let found = r.summaries.iter();
+    let found: Vec<_> = found
+        .map(|s| (s.status, s.state.map(|s| s.live_entities)))
+        .collect();
+    let prefix = CutoffStatus::ObservedPrefix;
+    assert_eq!(
+        found,
+        [
+            (prefix, Some(0)),
+            (CutoffStatus::ClockRegression, None),
+            (prefix, Some(1))
+        ]
     );
     assert!(r.final_state.entity(eid).is_some());
     assert_eq!(r.coverage.issues[&Issue::AfterPartBoundary].count, 1);
@@ -1485,8 +1498,8 @@ fn seek_entry_tail_and_history_gaps_stay_explicit() {
             bounded(2).map_err(|e| e.cause),
             Err(Error::LimitExceeded { .. })
         ));
-        // A clock regression withdraws located cutoffs, not the reason for
-        // cutoffs before the entry.
+        // A clock that goes back withdraws the cutoffs that it goes over, not the
+        // reason for cutoffs before the entry.
         let regressing = part(
             format,
             3,
@@ -1501,7 +1514,7 @@ fn seek_entry_tail_and_history_gaps_stay_explicit() {
             &Recording::open([&p2[..], &regressing], Limits::default()).unwrap(),
             2,
             Options {
-                summary_times_ms: vec![5, 32],
+                summary_times_ms: vec![5, 32, 35, 40],
                 ..Options::default()
             },
         )
@@ -1515,7 +1528,9 @@ fn seek_entry_tail_and_history_gaps_stay_explicit() {
             cutoffs,
             [
                 (CutoffStatus::BeforeEntry, false),
-                (CutoffStatus::ClockRegression, false)
+                (CutoffStatus::ObservedPrefix, true),
+                (CutoffStatus::ClockRegression, false),
+                (CutoffStatus::ObservedPrefix, true)
             ]
         );
         // Earlier parts change nothing in a seek entry.
@@ -2038,19 +2053,28 @@ fn a_time_before_a_seek_entry_keeps_its_reason_across_a_missing_part() {
         let parts = parts.map(|(n, packets)| part(format, n, SERVER_PLAYER_NO, packets));
         let recording = Recording::open(parts.iter().map(|p| &p[..]), Limits::default());
         let options = Options {
-            summary_times_ms: vec![5, 15],
-            snapshot_times_ms: vec![5, 15],
+            summary_times_ms: vec![5, 10, 15],
+            snapshot_times_ms: vec![5, 10, 15],
             max_world_changes: 100,
             max_track_points: 100,
             ..Options::default()
         };
         let report = reconstruct_from_seek(&recording.unwrap(), 2, options).unwrap();
         assert_eq!(report.part_gaps.len(), 1);
-        let reasons = [CutoffStatus::BeforeEntry, CutoffStatus::ClockRegression];
-        assert_eq!([0, 1].map(|i| report.summaries[i].status), reasons);
-        assert_eq!([0, 1].map(|i| report.snapshots[i].status), reasons);
-        let found = [5, 15].map(|ms| report.world_at(Moment::Time(ms)).unwrap_err());
-        assert_eq!(found, reasons);
+        // 10 ms is on both sides of the gap too. At 15 ms, all of that is past.
+        let reasons = [
+            CutoffStatus::BeforeEntry,
+            CutoffStatus::MissingPart,
+            CutoffStatus::ObservedPrefix,
+        ];
+        assert_eq!([0, 1, 2].map(|i| report.summaries[i].status), reasons);
+        assert_eq!([0, 1, 2].map(|i| report.snapshots[i].status), reasons);
+        let found = [5, 10, 15].map(|ms| report.world_at(Moment::Time(ms)));
+        assert_eq!(found[0], Err(reasons[0]));
+        assert_eq!(found[1], Err(reasons[1]));
+        let after = found[2].as_ref().unwrap();
+        let scope = StateScope::SinceMissingPart { part: 7 };
+        assert_eq!(after.summary.scope, scope);
     }
 }
 

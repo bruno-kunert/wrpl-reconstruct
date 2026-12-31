@@ -15,17 +15,17 @@ Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A se
 Rust 1.89 or newer is required. The crate is [not on crates.io](docs/publishing.md). Install the CLI from GitHub. `--features export` adds `wrpl-export`:
 
 ```sh
-cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.4.0
+cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.5.0
 ```
 
 Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.4.0" }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.5.0" }
 ```
 
-See [migration from 0.3.0](CHANGELOG.md#migration-from-030).
+See [migration from 0.4.0](CHANGELOG.md#migration-from-040).
 
 ## Library
 
@@ -250,6 +250,7 @@ The library was compared with a second reading of the packets in 127 private rec
 - Movement is what was recorded. It was not compared with the picture that the game shows. Packed ground positions lack the height of the level.
 - Server recordings give health after a hit as grades, not exact values. Not every hit is recorded.
 - A missing part ends the pass, or every identity if the recording continues after it. A file cut off inside its packets gives no report but an error that names the part or the input. See [incomplete recordings](docs/reconstruction.md#incomplete-recordings).
+- The packet clock can go back. The [times that it goes back over](docs/reconstruction.md#times-over-which-the-clock-goes-back) have no state. Packets always have one.
 - One report needs one full pass. There is no checkpointing or incremental API.
 - The limits bound what is kept, not the memory of the process or the time. Run untrusted files under limits of the system.
 - The API can change before 1.0.

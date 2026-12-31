@@ -37,7 +37,7 @@ for player in players.of_slot(PlayerSlot(2)) {
 ## Assignment
 
 - A player is one account at one slot. If another account takes the slot, a second player begins with the packet that names it. The time of the change itself is not recorded.
-- Lookups return a `HistoryGap` where the value is not known: in a missing part and after it until the account or value is recorded again, after the timeline ended, at times over which the clock goes back, or if a packet without a clock leaves the order open. A packet index avoids the last two cases.
+- Lookups return a `HistoryGap` where the value is not known: in a missing part and after it until the account or value is recorded again, after the timeline ended, at times [over which the clock goes back](reconstruction.md#times-over-which-the-clock-goes-back), or if a packet without a clock leaves the order open. A packet index avoids the last two cases.
 - A record belongs to a player if it names the slot, a vehicle whose owner claim names the slot, or a projectile that such a vehicle launched.
 - `PlayerEntry::vehicle` is the vehicle of the record and `current` the one established for the player at that packet. They differ for wrecks and missiles in flight.
 - `current` needs the player's reference and the vehicle's owner claim. Otherwise `VehicleGap` gives the reason.

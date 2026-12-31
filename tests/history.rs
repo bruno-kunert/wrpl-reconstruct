@@ -6,7 +6,7 @@ use wrpl::mpi::id;
 use wrpl::recording::{Recording, StreamEvent, TimestampOrigin};
 use wrpl::version::{FORMAT_18C2D, FORMAT_18C37};
 use wrpl::{Limits, PacketType, SERVER_PLAYER_NO};
-use wrpl_reconstruct::mission::Team;
+use wrpl_reconstruct::mission::{MissionGap, Team};
 use wrpl_reconstruct::stats::Stat;
 use wrpl_reconstruct::{
     Association, Boundary, CutoffStatus, EntityGap, Moment, Options, PlayerSlot, Report,
@@ -452,12 +452,22 @@ fn nothing_from_before_a_missing_part_is_in_a_later_state() {
                 ))
             );
         }
-        // If the clock goes back, only a packet names a state.
+        // The clock goes back to 50 ms after the gap, so the times up to 100 ms are on
+        // both sides.
         let parts = build(format, &[(0, first), (3, second(50))]);
         let report = run(&parts, None, kept());
-        for ms in [10, 60, 150] {
+        for ms in [50, 60, 100] {
             let found = report.world_at(Moment::Time(ms));
-            assert_eq!(found, Err(CutoffStatus::ClockRegression));
+            assert_eq!(found, Err(CutoffStatus::MissingPart));
+        }
+        for (ms, entity, scope) in [
+            (10, A, StateScope::FromStart),
+            (101, B, StateScope::SinceMissingPart { part: 3 }),
+            (150, B, StateScope::SinceMissingPart { part: 3 }),
+        ] {
+            let world = report.world_at(Moment::Time(ms)).unwrap();
+            let live: Vec<_> = world.entities.iter().map(|e| e.episode.entity).collect();
+            assert_eq!((live, world.summary.scope), (vec![entity], scope));
         }
         let last = report.world_at(Moment::Packet(u64::MAX)).unwrap();
         assert_eq!(last, report.final_state);
@@ -583,8 +593,8 @@ fn a_resolved_time_says_if_any_list_has_a_packet_without_a_clock() {
         assert_eq!(report.snapshots[0].status, CutoffStatus::ObservedPrefix);
         let mission = report.mission.as_ref().unwrap();
         let tickets = |at| {
-            let state = mission.team_at(Team(1), at).unwrap();
-            state.tickets.unwrap().value
+            let state = mission.team_at(Team(1), at)?;
+            Ok(state.tickets.unwrap().value)
         };
         for (ms, status, left) in [
             (19, CutoffStatus::ObservedPrefix, None),
@@ -593,8 +603,11 @@ fn a_resolved_time_says_if_any_list_has_a_packet_without_a_clock() {
             let resolved = report.resolve(ms);
             assert_eq!(resolved.status, status);
             let at = resolved.state.unwrap();
-            assert_eq!(left.map(|_| tickets(at)), left);
+            assert_eq!(left.map(|_| tickets(at)), left.map(Ok));
         }
-        assert_eq!(tickets(Moment::Time(30)), 900);
+        // By time alone, nobody knows which one it was.
+        let by_time = [19, 30, 60].map(|ms| tickets(Moment::Time(ms)));
+        let open = Err(MissionGap::Untimed);
+        assert_eq!(by_time, [Err(MissionGap::NotObserved), open, Ok(800)]);
     }
 }
