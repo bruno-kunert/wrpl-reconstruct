@@ -275,6 +275,12 @@ impl Exporter<'_> {
             sources.insert("projectiles", SourceValue::new(p.omitted, p.ended));
             decode_errors.insert("projectiles", p.decode_errors);
         }
+        if let Some(s) = &report.vehicle_states {
+            sources.insert("vehicle_states", SourceValue::new(s.omitted, s.ended));
+            decode_errors.insert("vehicle_states", s.decode_errors);
+            let named = s.unresolved.iter();
+            unresolved.extend(named.map(|(&i, &n)| (format!("vehicle_states_{}", name(i)), n)));
+        }
         if let Some(m) = &report.mission {
             sources.insert("mission", SourceValue::new(m.omitted, m.ended));
             decode_errors.insert("mission", m.decode_errors);

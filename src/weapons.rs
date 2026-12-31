@@ -18,7 +18,8 @@ use wrpl::weapon::WeaponKey;
 use crate::budget::{Budget, map_entry};
 use crate::combat::{JOINED_BYTES, OmittedLaunches};
 use crate::state::{
-    EntityGap, Episode, GroundSource, Issue, Moment, Observation, Provenance, Untimed,
+    EntityGap, Episode, Extent, ExtentGap, GroundSource, Issue, Moment, Observation, Provenance,
+    Untimed,
 };
 use crate::timeline::TargetGap;
 use crate::{PartGap, Report};
@@ -137,6 +138,17 @@ impl From<Untimed> for ViewGap {
     }
 }
 
+impl From<ExtentGap> for ViewGap {
+    fn from(gap: ExtentGap) -> Self {
+        match gap {
+            ExtentGap::MissingPart => Self::MissingPart,
+            ExtentGap::Untimed => Self::Untimed,
+            ExtentGap::Removed => Self::Removed,
+            ExtentGap::Ended => Self::Ended,
+        }
+    }
+}
+
 impl Report {
     /// The latest camera and aim of a vehicle at a moment, however old they are
     /// ([`Observation::freshness`]). Nothing is interpolated, and nothing says what the
@@ -151,9 +163,9 @@ impl Report {
         let Some(known) = weapons.vehicle(vehicle) else {
             // The same limits hold for a vehicle without any observation.
             let regressed = self.regressed.as_ref();
-            let none = VehicleWeapons::new(vehicle);
-            let none = none.bounded(weapons.ended, &self.part_gaps, regressed);
-            return none.known_at(at).and(Err(ViewGap::NotObserved));
+            let extent = Extent::new(vehicle, weapons.ended, &self.part_gaps, regressed);
+            extent.known_at(at, None)?;
+            return Err(ViewGap::NotObserved);
         };
         known.known_at(at)?;
         let view = at.latest(&known.views, |view| Some(view.at))?;
@@ -167,13 +179,7 @@ pub struct VehicleWeapons {
     pub episode: Episode,
     /// When the entity left the recording.
     pub removed: Option<PacketProvenance>,
-    ended: Option<PacketProvenance>,
-    /// The times over which the clock goes back.
-    regressed: Option<Range<u32>>,
-    /// The last missing part before the creation.
-    entered: Option<PartGap>,
-    /// The first missing part since the creation.
-    lost: Option<PartGap>,
+    extent: Extent,
     /// Turret angles, from the records that carry the motion of ground
     /// vehicles and ships. They continue after the vehicle's death.
     pub states: Vec<Observation<TurretState>>,
@@ -189,10 +195,7 @@ impl VehicleWeapons {
         Self {
             episode,
             removed: None,
-            ended: None,
-            regressed: None,
-            entered: None,
-            lost: None,
+            extent: Extent::default(),
             states: Vec::new(),
             turrets: Vec::new(),
             firings: Vec::new(),
@@ -201,46 +204,9 @@ impl VehicleWeapons {
         }
     }
 
-    /// Sets what limits the lookups by moment.
-    fn bounded(
-        self,
-        ended: Option<PacketProvenance>,
-        gaps: &[PartGap],
-        regressed: Option<&Range<u32>>,
-    ) -> Self {
-        let created = self.episode.first_packet;
-        let after = |at: PacketProvenance| at.stream_packet_index <= created;
-        let first = gaps.partition_point(|gap| gap.next.is_some_and(after));
-        Self {
-            ended,
-            regressed: regressed.cloned(),
-            entered: first.checked_sub(1).map(|last| gaps[last]),
-            lost: gaps.get(first).copied(),
-            ..self
-        }
-    }
-
     /// Whether the latest observation up to a moment is known to be the latest.
     fn known_at(&self, at: Moment) -> Result<(), ViewGap> {
-        let is_lost = self.lost.is_some_and(|gap| !at.is_before(&gap))
-            || self.entered.is_some_and(|gap| at.is_in_gap(&gap));
-        if is_lost {
-            return Err(ViewGap::MissingPart);
-        }
-        if at.is_ambiguous(self.regressed.as_ref()) {
-            return Err(ViewGap::Untimed);
-        }
-        for (last, gap) in [
-            (self.removed, ViewGap::Removed),
-            (self.ended, ViewGap::Ended),
-        ] {
-            if let Some(last) = last
-                && at.includes(last)?
-            {
-                return Err(gap);
-            }
-        }
-        Ok(())
+        Ok(self.extent.known_at(at, self.removed)?)
     }
 
     /// The firings, with the bullets of one shot together. Such bullets follow
@@ -637,7 +603,10 @@ impl State {
     pub(crate) fn finish(self, gaps: &[PartGap], regressed: Option<&Range<u32>>) -> Weapons {
         let ended = self.ended;
         let vehicles = self.vehicles.into_values();
-        let vehicles = vehicles.map(|v| v.bounded(ended, gaps, regressed));
+        let vehicles = vehicles.map(|v| VehicleWeapons {
+            extent: Extent::new(v.episode, ended, gaps, regressed),
+            ..v
+        });
         Weapons {
             records: self.records,
             vehicles: vehicles.collect(),

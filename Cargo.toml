@@ -1,6 +1,6 @@
 [package]
 name = "wrpl-reconstruct"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Offline state reconstruction for War Thunder WRPL recordings"
@@ -27,8 +27,8 @@ path = "src/bin/wrpl-export.rs"
 required-features = ["export"]
 
 [dependencies]
-# The parser at tag v0.2.2. crates.io has an unrelated crate named `wrpl`.
-wrpl = { version = "0.2.2", git = "https://github.com/bruno-kunert/wrpl.git", rev = "95bb3c08d0f23db97e08916f0b5a07aa6dae8c3f" }
+# The parser at tag v0.2.3. crates.io has an unrelated crate named `wrpl`.
+wrpl = { version = "0.2.3", git = "https://github.com/bruno-kunert/wrpl.git", rev = "605cf4002f6e5ab6a1acbfe6bb0b61ce7cac2448" }
 # Only with `export`.
 csv = { version = "1.4", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }

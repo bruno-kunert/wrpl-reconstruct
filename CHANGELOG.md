@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- [Vehicle state](docs/vehicle-state.md) over time, only with the new `Options::max_vehicle_states`: remaining rounds, loading, repairs, replenishment, crew, healing, fires, extinguishers and stowages. `Report::vehicle_states` holds a `VehicleHistory` for each vehicle with lookups at a packet or time. What is not known is a `StateGap`.
+- The collection `vehicle_states` of the [export](docs/export.md#collections). It is large, so it is only written with `--all` or `--only`.
+- Example `vehicle_state`.
+
+### Changed
+
+- `Collection::ALL` and `wrpl-export --all` include `vehicle_states`. All other files and the default export are the same as in 0.3.0, apart from the version in the manifest.
+- The parser is now WRPL 0.2.3. A crate that also depends on it directly needs the same `rev`.
+
+### Migration from 0.3.0
+
+| 0.3.0 | 0.4.0 |
+|---|---|
+| `Options` literal with all fields | End it with `..Options::default()` |
+
 ## 0.3.0
 
 ### Added

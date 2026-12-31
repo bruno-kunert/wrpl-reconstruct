@@ -12,6 +12,7 @@
 | `stats` | Player statistics and final results |
 | `weapons` | Turret angles, firing, camera, aim and sensor targets |
 | `projectiles` | Projectile entities, samples and explosions |
+| `vehicle_state` | Rounds, loading, repairs, replenishment, crew, fires and stowages |
 | `mission` | Tickets, zones, airfields, tasks, captures and the result |
 | `combat` | Joins of vehicles, weapons, projectiles and timeline entries |
 | `players` | Assignment of these entries to players |
@@ -20,7 +21,7 @@
 
 `wrpl` owns the wire format. This crate selects the messages and fields it applies and keeps the decoder context that the parser leaves to its caller. That context is the ECS template registry, the message class table of each part and the ground motion histories.
 
-One pass feeds everything. Packets go through `decode` in chronological order. `world` applies each observation and emits events, track points and timeline entries. `weapons`, `projectiles` and `mission` keep their own lists. Enabling one of them or the timeline changes no other output, unless the lists reach `max_retained_bytes`.
+One pass feeds everything. Packets go through `decode` in chronological order. `world` applies each observation and emits events, track points and timeline entries. `weapons`, `projectiles`, `vehicle_state` and `mission` keep their own lists. Enabling one of them or the timeline changes no other output, unless the lists reach `max_retained_bytes`.
 
 `combat`, `players` and `export` run after the pass, on the finished report. They borrow it and copy no record. Lookups at a packet or time read the same lists.
 

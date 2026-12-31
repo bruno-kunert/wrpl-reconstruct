@@ -22,6 +22,7 @@
 //! | Camera and aim at a time | [`Options::max_weapon_observations`] | [`Report::view_at`] |
 //! | Projectile trajectories | [`Options::max_projectile_samples`] | [`Report::projectiles`] |
 //! | Launches, hits and explosions with their vehicles and projectiles | the two options above and the timeline | [`Report::combat`] |
+//! | Rounds, loading, repairs, replenishment, crew, fires and stowages over time | [`Options::max_vehicle_states`] | [`Report::vehicle_states`] |
 //! | Tickets, zones, airfields, tasks and the phases of the match | [`Options::max_mission_events`] | [`Report::mission`] |
 //! | Captures with the credited players, and the result of the match | the timeline and the mission | [`players::Players::captures`], [`players::Players::outcome`] |
 //! | Gameplay, damage, names, chat and statistics | [`Options::max_timeline_events`] | [`Report::timeline`] |
@@ -59,6 +60,7 @@ pub mod projectiles;
 mod state;
 pub mod stats;
 pub mod timeline;
+pub mod vehicle_state;
 pub mod weapons;
 mod world;
 
@@ -144,14 +146,18 @@ pub struct Options {
     /// ([`projectiles::Projectiles`]). Zero decodes none and leaves
     /// [`Report::projectiles`] `None`.
     pub max_projectile_samples: usize,
+    /// Retain the first this many changes of recorded vehicle states
+    /// ([`vehicle_state::VehicleStates`]). Records that repeat a value do not count.
+    /// Zero decodes none and leaves [`Report::vehicle_states`] `None`.
+    pub max_vehicle_states: usize,
     /// Retain the first this many mission events, objectives and areas
     /// ([`mission::Mission`]). Zero decodes none and leaves [`Report::mission`]
     /// `None`.
     pub max_mission_events: usize,
     /// Limit on the bytes of all lists above together, whichever a recording fills.
     /// It counts [`Report::events`], the tracks, the history, the timeline, weapon
-    /// observations, projectiles and the mission with their text, and what
-    /// [`Report::combat`] and [`combat::Combat::players`] need for them. A list
+    /// observations, projectiles, vehicle states and the mission with their text, and
+    /// what [`Report::combat`] and [`combat::Combat::players`] need for them. A list
     /// ends at its first record that does not fit, as at its own limit, and says so
     /// in the same place. [`Retained::is_exhausted`] tells the two apart. Up to this
     /// limit, no list changes another, except that the history needs the tracks. None
@@ -180,6 +186,7 @@ impl Default for Options {
             max_weapon_observations: 0,
             weapon_records: weapons::WeaponRecords::default(),
             max_projectile_samples: 0,
+            max_vehicle_states: 0,
             max_mission_events: 0,
             max_retained_bytes: 1 << 30,
         }
@@ -349,6 +356,8 @@ pub struct Report {
     pub weapons: Option<weapons::Weapons>,
     /// Projectiles, if [`Options::max_projectile_samples`] requested them.
     pub projectiles: Option<projectiles::Projectiles>,
+    /// Vehicle states, if [`Options::max_vehicle_states`] requested them.
+    pub vehicle_states: Option<vehicle_state::VehicleStates>,
     /// The mission, if [`Options::max_mission_events`] requested it.
     pub mission: Option<mission::Mission>,
     #[cfg(feature = "export")]
@@ -718,6 +727,13 @@ fn pass<S: PartSource>(
         let limit = options.max_projectile_samples;
         world.projectiles = Some(projectiles::State::new(limit, retained.clone()));
     }
+    if options.max_vehicle_states > 0 {
+        world.states = Some(vehicle_state::State::new(
+            options.max_vehicle_states,
+            recording.identity().is_server(),
+            retained.clone(),
+        ));
+    }
     if options.max_mission_events > 0
         && let Some(first) = recording.parts().next()
     {
@@ -933,7 +949,8 @@ fn pass<S: PartSource>(
         history.out.clock_regressed = clock_regressed;
     }
     let entered_ms = entry.and_then(|entry| entry.time_ms);
-    let output = world.finish(&part_gaps, regressed.as_ref(), entered_ms);
+    let end_ms = clock.map(|_| highest);
+    let output = world.finish(&part_gaps, regressed.as_ref(), entered_ms, end_ms);
     let retained = Retained {
         bytes: (options.max_retained_bytes - retained.left()) as u64,
         limit: options.max_retained_bytes as u64,
@@ -963,6 +980,7 @@ fn pass<S: PartSource>(
         timeline: output.timeline,
         weapons: output.weapons,
         projectiles: output.projectiles,
+        vehicle_states: output.states,
         mission: output.mission,
         #[cfg(feature = "export")]
         origin: Origin(recording.identity()),

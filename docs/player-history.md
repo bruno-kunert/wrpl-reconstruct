@@ -70,7 +70,8 @@ A kill message, the death of a vehicle and a change of a counter are separate en
 ## Not covered
 
 - Joining, leaving and choosing a vehicle or weapon. The recording has no message for them that is understood.
-- Repairs, reloads, remaining ammunition, scouting and crew. The parser decodes several of these messages, but this crate does not assign them.
+- Repairs, loading, remaining rounds and crew. They are [states of a vehicle](vehicle-state.md), not entries of a player.
+- Scouting. The parser decodes its messages, but this crate does not assign them.
 - Who took part in a capture, beyond the [recorded credit](mission.md#captures).
 - Chat, which holds a display name and no player reference.
 - Hits that the recording leaves out. Client recordings hold only what the server sent to the recorder.

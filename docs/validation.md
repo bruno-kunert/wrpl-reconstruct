@@ -11,7 +11,7 @@ The recordings are private and not distributed. This page states what was checke
 
 The 127 recordings have 1,009 files and 1.44 GB. They cover ground, air and naval battles and a few simulator battles. In 14 of them parts are missing. Two client recordings have a packet clock that goes backwards. No client recording is of a naval battle or has several parts, and no recording leaves out a part in the middle.
 
-Version 0.1.0 was checked with 65 recordings, most of them the same. Counts marked with 65 recordings are from then.
+Version 0.1.0 was checked with 65 recordings, most of them the same. Counts marked with 65 recordings are from then. [Vehicle state](vehicle-state.md) was also checked with 88 further recordings, 6 from servers and 82 from clients. The rules for crew, fires, replenishment and stowages were made before these were read.
 
 ## Checks on real recordings
 
@@ -27,10 +27,13 @@ Separate programs walked the packets themselves and kept their own tables of ent
 | World states after the pass against requested ones, at times and packets | 240,716 | 0 |
 | Camera and aim at times | 2,099,198 | 0 |
 | Direction, speed, distance and start of hits | 86,264 | 0 |
+| Values of vehicle states: rounds, loading, repairs, crew and one countdown of replenishment | 1,430,707 | 0 |
+| Values of vehicle states: all but rounds and loading, 215 recordings | 730,501 | 0 |
+| Vehicle states with a part taken out, against the whole recording | 3,143,644 | 0 |
 
-Projectile positions may differ by 2 mm and velocities by 0.1 mm/s in the last check, because the second decoder rounds differently.
+Projectile positions may differ by 2 mm and velocities by 0.1 mm/s from those of the second decoder, because it rounds differently.
 
-A decoder in another language, written from the format documentation, read 27 of the recordings. All 19,075 hits, 1,297,792 records of camera and aim and 860 bot flags are equal to the [export](export.md).
+A decoder in another language, written from the format documentation, read 27 of the recordings. All 19,075 hits, 1,297,792 records of camera and aim and 860 bot flags are equal to the [export](export.md). Such a decoder also read the records of vehicle states: 1,079,218 of ground units and 13,539 of aircraft in 9 recordings, and 67,110 of crew, healing, fires, extinguishers and stowages in 16. All are equal.
 
 Some checks compare records that the game wrote independently of each other:
 
@@ -39,6 +42,10 @@ Some checks compare records that the game wrote independently of each other:
 - Captures: 384 of 386 rises of a capture counter are in the packet of a change of owner. In 300 of the 303 with a known position, the player's vehicle is inside the area.
 - Winners: the other team has no tickets left in all 81 recordings that name one.
 - Final statistics equal the stored results in 41,891 of 41,892 values.
+- Rounds: the loaded set is the one that loses rounds in all 51,975 shots of weapons of tanks and ships with several sets.
+- Repairs: all 4,776 whose time ran out come with a report of a restored part.
+
+Version 0.4.0 changes no output of 0.3.0. For all 127 recordings, the CLI with `--gameplay` prints the same, and the export of every collection that 0.3.0 has is the same, with states every 10 s. One recording lacks its first part and so has no states to compare.
 
 Version 0.3.0 adds the bot flag to the timeline, the totals of the CLI and the HTML report. In 0.2.1, the output of both was the same as in 0.1.0 for all 127 recordings.
 
@@ -55,6 +62,7 @@ Checks of 0.1.0 on five recordings also covered the world state at 279 times, re
 - 1,000 recordings with randomly damaged clocks and payloads,
 - output limits, the size limit of the HTML page and hostile text in it,
 - states at any time against requested ones, also in random recordings,
+- vehicle states: reused IDs, missing parts, seek entry, limits, paused and rising countdowns, late ends, numbers that mean nothing and truncated messages,
 - the export: missing values, references between files, truncation, hostile text, failing writers and both formats read with Python.
 
 ## Performance
@@ -86,6 +94,7 @@ Recordings are untrusted input. `wrpl::Limits` bounds what the parser allocates.
 | `max_weapon_observations` | 0 | All lists of weapon observations end there. Each turret slot of a record counts |
 | `max_projectile_samples` | 0 | Later projectiles, samples and explosions are counted, not kept |
 | `max_mission_events` | 0 | The events and objectives end there |
+| `max_vehicle_states` | 0 | All lists of vehicle states end there. Records that repeat a value do not count |
 | Names, keys and chat text | 16 MiB | The timeline ends there |
 | Model path | 256 bytes | The model is dropped and counted |
 | Results rows | 4,096 | Later rows are counted, not kept |
@@ -131,4 +140,5 @@ The crate contains no `unsafe` code.
 - One match recorded by both a client and the server. None was available, so client and server recordings were only compared as groups.
 - Missing parts in the middle, reuse of a whole projectile ID and redefined objectives. They occur in synthetic tests only.
 - Client recordings of naval battles.
+- What the game shows of crew, fires, rounds and repairs. Vehicle states were compared with recorded data only.
 - Fuzzing in this repository. The reconstruction, its lookups, limits and export were fuzzed during development, but the targets are not included.
