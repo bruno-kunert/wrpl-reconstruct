@@ -5,7 +5,7 @@
 Both need the feature `export`, which is off by default and adds `serde`, `serde_json` and `csv`.
 
 ```sh
-cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.4.0
+cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.6.0
 wrpl-export OUT_DIR PART.wrpl...                          # players, vehicles, events, mission, results
 wrpl-export --all --csv OUT_DIR PART.wrpl...              # also all observations, tables as CSV
 wrpl-export --only movement,vehicles OUT_DIR PART.wrpl...
@@ -17,7 +17,7 @@ wrpl-export --only sampled_vehicles,sample_times --every 1000 --from 60000 --to 
 In Rust, with the feature in `Cargo.toml`:
 
 ```toml
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.4.0", features = ["export"] }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.6.0", features = ["export"] }
 ```
 
 ```rust

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+Adds optional client camera and aircraft cockpit telemetry histories for **client recordings only**, and updates to the WRPL 0.3.0 parser. Existing reports and exports are unchanged when the new options stay at their default (`0`).
+
+### Added
+
+- [Client camera](docs/camera-telemetry.md#client-camera) (`client_camera` module): `Options::max_client_camera_samples`, `Report::client_camera`, and `Report::client_camera_at`. Available only in client recordings (exception: server recordings may emit `0xD044` with the `0xFFFFFFFF` clear sentinel, recorded as `None` in `mode_changes`). Records `0xD043` camera poses, `0xD045` local-player/hero bindings, and `0xD044` state words with typed `CameraReference` resolution (`Hero`, `HeroNonAlive`, `Attached`, `AttachedUnresolved`, `Unavailable`). `CameraSample::world_position` requires a matching live `Episode` and refuses dead, unresolved, or mismatched references. Kept separate from server-only `weapons::View` (`0xF0CC`), which has different semantics.
+- [Aircraft cockpit telemetry](docs/camera-telemetry.md#aircraft-cockpit-telemetry) (`telemetry` module): `Options::max_telemetry_samples`, `Report::telemetry`, and `Report::telemetry_at`. Available only in client recordings, describing only the recording player's active aircraft when it has a cockpit (never other aircraft in the battle, ground vehicles, or cockpit-less vehicles). Available channels depend on cockpit instrumentation (e.g. analog vs. glass-cockpit aircraft), missing channels must not be interpreted as zero, and recorded cockpit telemetry remains distinct from derived `Track` vehicle movement.
+- Example `telemetry_report`: offline HTML/SVG flight telemetry and camera report with a built-in synthetic flight mode when run with no replay paths.
+
+### Changed
+
+- `Options` gained `max_client_camera_samples` and `max_telemetry_samples` (default `0`). Both count against `Options::max_retained_bytes`.
+- `Report` gained `client_camera` and `telemetry`.
+- The parser is now WRPL 0.3.0 (adds `#[non_exhaustive]` on evolving wire enums, `mpi::float_bank`, `ReplayCameraState` helpers, and format `0x18C37` decoding improvements). A crate that also depends on `wrpl` directly needs the same `rev`.
+
+### Migration from 0.5.0
+
+| 0.5.0 | 0.6.0 |
+|---|---|
+| `Options` literal with all fields | End it with `..Options::default()` |
+| Separate direct `wrpl` dependency at `0.2.3` | Update to `wrpl 0.3.0` (or use `wrpl_reconstruct::wrpl`) |
+
 ## 0.5.0
 
 Better lookups by time where the packet clock goes back. Lookups by packet work as in 0.4.0, and the parser is the same.

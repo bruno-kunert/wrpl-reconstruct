@@ -28,6 +28,8 @@
 //! | Gameplay, damage, names, chat and statistics | [`Options::max_timeline_events`] | [`Report::timeline`] |
 //! | Bot flag, statistics, vehicle and aim of a player at a time | the timeline | [`players::Player`] |
 //! | History of one player | the timeline, and the options whose records it should hold | [`combat::Combat::players`] |
+//! | Client camera poses and local-player bindings | [`Options::max_client_camera_samples`] | [`Report::client_camera`], [`Report::client_camera_at`] |
+//! | Client aircraft cockpit telemetry | [`Options::max_telemetry_samples`] | [`Report::telemetry`], [`Report::telemetry_at`] |
 //! | Final results | always | [`Report::final_results`] |
 //! | Missing context | always | [`Report::reached_end`], [`Report::coverage`], [`Report::is_partial`] |
 //!
@@ -48,6 +50,7 @@
 //! ```
 
 mod budget;
+pub mod client_camera;
 mod clock;
 pub mod combat;
 mod decode;
@@ -60,6 +63,7 @@ pub mod players;
 pub mod projectiles;
 mod state;
 pub mod stats;
+pub mod telemetry;
 pub mod timeline;
 pub mod vehicle_state;
 pub mod weapons;
@@ -156,11 +160,23 @@ pub struct Options {
     /// ([`mission::Mission`]). Zero decodes none and leaves [`Report::mission`]
     /// `None`.
     pub max_mission_events: usize,
+    /// Retain the first this many client camera poses, mode changes and
+    /// local-player bindings ([`client_camera::ClientCamera`]). Available in
+    /// client recordings only (distinct from server-only [`weapons::View`];
+    /// server recordings may emit only `0xD044 = 0xFFFFFFFF` clear sentinels).
+    /// Zero decodes none and leaves [`Report::client_camera`] `None`.
+    pub max_client_camera_samples: usize,
+    /// Retain the first this many client aircraft cockpit telemetry snapshots
+    /// ([`telemetry::AircraftTelemetry`]). Available in client recordings only
+    /// for the recording player's active aircraft (when it has a cockpit);
+    /// missing channels must not be interpreted as zero. Zero decodes none and
+    /// leaves [`Report::telemetry`] `None`.
+    pub max_telemetry_samples: usize,
     /// Limit on the bytes of all lists above together, whichever a recording fills.
     /// It counts [`Report::events`], the tracks, the history, the timeline, weapon
-    /// observations, projectiles, vehicle states and the mission with their text, and
-    /// what [`Report::combat`] and [`combat::Combat::players`] need for them. A list
-    /// ends at its first record that does not fit, as at its own limit, and says so
+    /// observations, projectiles, vehicle states, the mission, client camera
+    /// records and aircraft telemetry with their text, and what [`Report::combat`]
+    /// and [`combat::Combat::players`] need for them. A list ends at its first record that does not fit, as at its own limit, and says so
     /// in the same place. [`Retained::is_exhausted`] tells the two apart. Up to this
     /// limit, no list changes another, except that the history needs the tracks. None
     /// ever changes the state of the world or whether the reconstruction succeeds.
@@ -190,6 +206,8 @@ impl Default for Options {
             max_projectile_samples: 0,
             max_vehicle_states: 0,
             max_mission_events: 0,
+            max_client_camera_samples: 0,
+            max_telemetry_samples: 0,
             max_retained_bytes: 1 << 30,
         }
     }
@@ -363,6 +381,16 @@ pub struct Report {
     pub vehicle_states: Option<vehicle_state::VehicleStates>,
     /// The mission, if [`Options::max_mission_events`] requested it.
     pub mission: Option<mission::Mission>,
+    /// Client camera stream (`0xD043` / `0xD044` / `0xD045`), if
+    /// [`Options::max_client_camera_samples`] requested it. Client recordings
+    /// only (server recordings may emit only `0xD044 = 0xFFFFFFFF` clear
+    /// sentinels) and distinct from server-only [`weapons::View`] (`0xF0CC`).
+    pub client_camera: Option<client_camera::ClientCamera>,
+    /// Client aircraft cockpit telemetry (`0xD04A`), if
+    /// [`Options::max_telemetry_samples`] requested it. Client recordings only,
+    /// covering only the recording player's active aircraft (when it has a
+    /// cockpit); distinct from derived [`Track`] movement.
+    pub telemetry: Option<telemetry::AircraftTelemetry>,
     #[cfg(feature = "export")]
     pub(crate) origin: Origin,
 }
@@ -436,6 +464,39 @@ impl Report {
                         .iter()
                         .all(|a| matches!(a, BoundaryAnomaly::UnvisitedOrdinaryParts { .. }))
             }
+        }
+    }
+
+    /// Latest recorded client camera pose at a moment, if
+    /// [`Options::max_client_camera_samples`] was requested.
+    ///
+    /// Distinct from [`Self::view_at`], which reads server-only `0xF0CC`
+    /// controller views.
+    pub fn client_camera_at(
+        &self,
+        at: Moment,
+    ) -> std::result::Result<&Observation<client_camera::CameraSample>, client_camera::CameraGap>
+    {
+        match &self.client_camera {
+            Some(camera) => camera.at(at),
+            None => Err(client_camera::CameraGap::NotRequested),
+        }
+    }
+
+    /// Latest recorded client aircraft cockpit telemetry snapshot at a moment,
+    /// if [`Options::max_telemetry_samples`] was requested.
+    ///
+    /// Available only in client recordings for the recording player's active
+    /// aircraft (when it has a cockpit); distinct from derived [`Track`]
+    /// movement, and missing channels must not be interpreted as zero.
+    pub fn telemetry_at(
+        &self,
+        at: Moment,
+    ) -> std::result::Result<&Observation<telemetry::TelemetrySample>, telemetry::TelemetryGap>
+    {
+        match &self.telemetry {
+            Some(telemetry) => telemetry.at(at),
+            None => Err(telemetry::TelemetryGap::NotRequested),
         }
     }
 
@@ -729,12 +790,29 @@ fn pass<S: PartSource>(
             retained.clone(),
         ));
     }
+    let recorder = u16::try_from(recording.identity().player_no)
+        .ok()
+        .map(PlayerSlot);
     if options.max_mission_events > 0
         && let Some(first) = recording.parts().next()
     {
         let setup = mission::MissionSetup::new(first.header());
         let limit = options.max_mission_events;
         world.mission = Some(mission::State::new(setup, limit, retained.clone()));
+    }
+    if options.max_client_camera_samples > 0 {
+        world.client_camera = Some(client_camera::State::new(
+            options.max_client_camera_samples,
+            retained.clone(),
+            recorder,
+        ));
+    }
+    if options.max_telemetry_samples > 0 {
+        world.telemetry = Some(telemetry::State::new(
+            options.max_telemetry_samples,
+            retained.clone(),
+            recorder,
+        ));
     }
     // Cutoff -> (summary requested, snapshot requested).
     let mut cutoffs = BTreeMap::<u32, (bool, bool)>::new();
@@ -930,9 +1008,7 @@ fn pass<S: PartSource>(
     };
     Ok(Report {
         entry: entry.map_or(Entry::Ordinary, Entry::Seek),
-        recorder: u16::try_from(recording.identity().player_no)
-            .ok()
-            .map(PlayerSlot),
+        recorder,
         completion,
         part_gaps,
         coverage: output.coverage,
@@ -954,6 +1030,8 @@ fn pass<S: PartSource>(
         projectiles: output.projectiles,
         vehicle_states: output.states,
         mission: output.mission,
+        client_camera: output.client_camera,
+        telemetry: output.telemetry,
         #[cfg(feature = "export")]
         origin: Origin(recording.identity()),
     })

@@ -1,6 +1,6 @@
 # Reconstruction semantics
 
-This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.3/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
+This page defines what the reported values mean. The wire format itself is described in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.3.0/docs/format). Measured statements refer to the recordings listed in [validation](validation.md).
 
 ## Principles
 
@@ -45,7 +45,7 @@ clock   10  30  20  25  40  50
 At 25 ms, packets 0, 2 and 3 are past, but not packet 1 between them. No cut exists from 20 to 29 ms. From 30 ms on, there is one again for each time.
 
 - `Report::regressed_times` gives these ranges, here `20..30`. It is usually empty. The end of a range is the first time after it that the clock does not go back over.
-- Every lookup by time refuses the same times: snapshots and summaries, `resolve`, `world_at` and `vehicle_at` with `CutoffStatus::ClockRegression`, the lookups of players, statistics, camera, aim, vehicle states and the mission with `Untimed`, and `VehicleWeapons::at` with `None`.
+- Every lookup by time refuses the same times: snapshots and summaries, `resolve`, `world_at` and `vehicle_at` with `CutoffStatus::ClockRegression`, the lookups of players, statistics, camera, aim, client camera, aircraft telemetry, vehicle states and the mission with `Untimed`, and `VehicleWeapons::at` with `None`.
 - Other reasons come first: `BeforeEntry` or `MissingPart` before a [seek entry](#seek-entry), and `MissingPart` in a [missing part](#missing-parts-in-the-middle) or on both sides of it.
 - A lookup by packet always names one state. To play a recording, resolve each time once and pass the packet on. In a range, keep the last resolved packet or go on at the end of the range.
 - Of more than 1,024 ranges, the last one covers all others and the times between them. This only refuses more.
@@ -59,7 +59,7 @@ A packet without a clock can also leave a time open. `resolve`, `world_at` and s
 | Lookup by time | After the highest clock |
 |---|---|
 | Snapshots, summaries, `resolve`, `world_at`, `vehicle_at`, sampled export | `CutoffStatus::BeyondObservedTime` |
-| Vehicle states | `StateGap::AfterEnd` |
+| Vehicle states, client camera, aircraft telemetry | `StateGap::AfterEnd` / `CameraGap::AfterEnd` / `TelemetryGap::AfterEnd` |
 | Players, statistics, bot flag, camera, aim, turrets and mission | The last recorded value |
 
 Other reasons for a gap stay the same after it, such as a removed vehicle, a replaced account, a list that ended, a missing part or a packet without a clock. If the recording ends without its end marker, the first group has no state from the highest clock on (`IncompleteTail` at that clock), while the others give the last value.
