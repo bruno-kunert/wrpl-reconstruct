@@ -6,7 +6,7 @@ Offline state reconstruction for War Thunder WRPL recordings. One pass over a lo
 
 ## Relationship to WRPL
 
-[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.2.3 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
+[WRPL](https://github.com/bruno-kunert/wrpl) specifies the replay format and provides the parser. This crate uses the WRPL 0.3.0 parser to decode packets and adds the state across them. It supports client and server recordings of the formats `0x18C2D` and `0x18C37`.
 
 Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A separate `wrpl` dependency has other types, even at the same version.
 
@@ -15,17 +15,17 @@ Parser types appear in this API. Use them through `wrpl_reconstruct::wrpl`. A se
 Rust 1.89 or newer is required. The crate is [not on crates.io](docs/publishing.md). Install the CLI from GitHub. `--features export` adds `wrpl-export`:
 
 ```sh
-cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.5.0
+cargo install --locked --features export --git https://github.com/bruno-kunert/wrpl-reconstruct --tag v0.6.0
 ```
 
 Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
-wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.5.0" }
+wrpl-reconstruct = { git = "https://github.com/bruno-kunert/wrpl-reconstruct", tag = "v0.6.0" }
 ```
 
-See [migration from 0.4.0](CHANGELOG.md#migration-from-040).
+See [migration from 0.5.0](CHANGELOG.md#migration-from-050).
 
 ## Library
 
@@ -110,7 +110,9 @@ What is not known is an error with the reason, never a default value.
 | Movement tracks | `max_track_points`, `track_entities` | `Report::tracks` |
 | Gameplay, damage, statistics, names and chat | `max_timeline_events` | `Report::timeline` |
 | Turret angles, firing, camera and sensor targets | `max_weapon_observations`, `weapon_records` | `Report::weapons` |
-| Camera and aim of a vehicle or player at any time | the same, for players also `max_timeline_events` | `Report::view_at`, `Player::view_at` |
+| Camera and aim of a vehicle or player at any time (server recordings only) | the same, for players also `max_timeline_events` | `Report::view_at`, `Player::view_at` |
+| Client camera poses and local-player bindings (client recordings only) | `max_client_camera_samples` | `Report::client_camera`, `Report::client_camera_at` |
+| Cockpit telemetry of the recording player's aircraft (client recordings only) | `max_telemetry_samples` | `Report::telemetry`, `Report::telemetry_at` |
 | Projectiles, trajectories and explosions | `max_projectile_samples` | `Report::projectiles` |
 | Launches and hits with vehicle, weapon and projectile | the three options above | `Report::combat` |
 | Direction, speed and distance from the launch of a hit | `max_timeline_events` | `HitDetail::flight` |
@@ -124,7 +126,7 @@ What is not known is an error with the reason, never a default value.
 
 Lists with an option that is 0 by default are not built unless requested. Up to the shared limit below, no option changes the output of another, except that the history of the world needs the tracks. Each list ends at its limit and says where. All lists together also end at `max_retained_bytes`, 1 GiB by default. `Report::retained` tells how much was used. See [limits](docs/validation.md#limits-on-input-and-output).
 
-Read what the values mean before using them: [world state and timeline](docs/reconstruction.md), [weapons and projectiles](docs/combat.md), [vehicle state](docs/vehicle-state.md), [player histories](docs/player-history.md) and [mission](docs/mission.md). Run `cargo doc --open` for the API reference.
+Read what the values mean before using them: [world state and timeline](docs/reconstruction.md), [weapons and projectiles](docs/combat.md), [vehicle state](docs/vehicle-state.md), [client camera and telemetry](docs/camera-telemetry.md), [player histories](docs/player-history.md) and [mission](docs/mission.md). Run `cargo doc --open` for the API reference.
 
 ## Try it without a replay
 
@@ -201,6 +203,7 @@ Run them with `cargo run --release --example NAME -- ARGUMENTS`.
 | [`mission_timeline`](examples/mission_timeline.rs) | `PART...` | Capture zones, tickets, owners, captures and the result |
 | [`reconstruction_summary`](examples/reconstruction_summary.rs) | `PART...` | Totals, results and diagnostics |
 | [`html_report`](examples/html_report/main.rs) | `[--names] [--every SECONDS] OUT.html PART...` | An offline HTML page |
+| [`telemetry_report`](examples/telemetry_report.rs) | `OUT.html [PART...]` | Offline SVG aircraft telemetry and camera report. Without replay paths, renders a synthetic flight |
 | [`read_export.py`](examples/export/read_export.py) | `DIRECTORY COMMAND`, run with Python | Movement, events, statistics, missiles and tickets of an export |
 
 `world_at 70000` on the synthetic recording prints:
@@ -239,7 +242,8 @@ The library was compared with a second reading of the packets in 127 private rec
 - A player history holds what was recorded about the player, not every action. Inputs are not recorded.
 - Only a few recorded messages name a turret slot. Shots are not assigned to slots, and names of weapons and slots need game assets.
 - [Vehicle state](docs/vehicle-state.md) has no crew roles, ammunition names, capacities or ready racks, and no causes of fires and repairs. Client recordings have rounds of tanks and ships only for the recorder's vehicle.
-- Camera and aim exist in server recordings only, and not for every vehicle. They are what the client sent, not what the player saw.
+- Server `View` (`0xF0CC`) exists in server recordings only (and not for every vehicle); it carries client-sent controller vectors rather than what the player saw, and is a separate data source from client camera records.
+- [Client camera and aircraft cockpit telemetry](docs/camera-telemetry.md) (`0xD043`, `0xD045`, `0xD04A`) are available only in client recordings (server recordings may emit `0xD044` only with the `0xFFFFFFFF` clear sentinel). Cockpit telemetry describes only the recording player's active aircraft when it has a cockpit (never other aircraft in the battle, ground vehicles, or cockpit-less vehicles); available channels depend on cockpit instrumentation (glass-cockpit aircraft may omit analog flight gauges); missing channels must not be interpreted as zero; recorded cockpit telemetry remains distinct from derived vehicle movement (`Track`); and the horizontal vs. vertical FOV axis is unresolved.
 - The bot flag is the game's mark at a moment, not a property of the account. A person's account can have it at first.
 - The place of a direct hit is the last simulated one before it. The exact place and velocity of an impact and the length of a flight path are not known. See [the flight of a hit](docs/combat.md#the-flight-of-a-hit).
 - Contested zones and participants of a capture without a credit are not recorded. Not every recording names a winner.

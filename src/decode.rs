@@ -279,6 +279,12 @@ impl Decoder {
             apply_projectile_mpi(self.format, &envelope, at, world);
             return Ok(());
         }
+        if (world.client_camera.is_some() || world.telemetry.is_some())
+            && envelope.object.raw == mpi::REPLAY_OBJECT
+        {
+            apply_replay_object(self.format, &envelope, at, world);
+            return Ok(());
+        }
         if envelope.object.raw != mpi::GAME_OBJECT
             || !matches!(
                 envelope.message,
@@ -980,6 +986,120 @@ fn apply_bullet_or_launch(
             None if class == UNIT_LAUNCH_SHELL => w.unread_launch(at),
             None => w.error(),
         }
+    }
+}
+
+/// Replay singleton (`0x5803`) client camera and aircraft cockpit telemetry.
+fn apply_replay_object(
+    format: u32,
+    envelope: &mpi::Envelope<'_>,
+    at: PacketProvenance,
+    world: &mut World,
+) {
+    let want_camera = world.client_camera.is_some();
+    let want_telemetry = world.telemetry.is_some();
+    match envelope.message {
+        id::REPLAY_LOCAL_PLAYER => match envelope.decode_for_format(format) {
+            Ok(Some(Message::ReplayLocalPlayer(lp))) => {
+                if let Some(slot) = lp
+                    .local_player_no
+                    .and_then(|raw| u16::try_from(raw).ok())
+                    .map(PlayerSlot)
+                    && let Some(tel) = &mut world.telemetry
+                {
+                    tel.set_local_player(slot);
+                }
+                if let Some(cam) = &mut world.client_camera {
+                    cam.local_player(&lp, at);
+                }
+            }
+            _ => {
+                if let Some(cam) = &mut world.client_camera {
+                    cam.error();
+                }
+                if let Some(tel) = &mut world.telemetry {
+                    tel.error();
+                }
+            }
+        },
+        id::REPLAY_STATE_WORD if want_camera => match envelope.decode_for_format(format) {
+            Ok(Some(Message::ReplayNotice(notice))) => {
+                if let mpi::ReplayNoticeKind::StateWord(Some(mode)) = notice.kind
+                    && let Some(cam) = &mut world.client_camera
+                {
+                    cam.mode(mode, at);
+                }
+            }
+            _ => {
+                if let Some(cam) = &mut world.client_camera {
+                    cam.error();
+                }
+            }
+        },
+        id::REPLAY_CAMERA_STATE if want_camera => match envelope.decode_for_format(format) {
+            Ok(Some(Message::ReplayCameraState(state))) => {
+                let reference = match state.flag_6 {
+                    Some(true) => match state.attached_entity() {
+                        Some(id) => match world.live_entity_episode(id) {
+                            Some(episode) => {
+                                crate::client_camera::CameraReference::Attached(episode)
+                            }
+                            None => {
+                                crate::client_camera::CameraReference::AttachedUnresolved(Some(id))
+                            }
+                        },
+                        None => crate::client_camera::CameraReference::AttachedUnresolved(None),
+                    },
+                    Some(false) => {
+                        let hero = world
+                            .client_camera
+                            .as_ref()
+                            .and_then(|cam| cam.local_player_slot())
+                            .and_then(|slot| world.player_live_vehicle(slot));
+                        match hero {
+                            Some((episode, Some(unit_state))) if unit_state.is_dead() => {
+                                crate::client_camera::CameraReference::HeroNonAlive {
+                                    episode,
+                                    state: unit_state,
+                                }
+                            }
+                            Some((episode, _)) => {
+                                crate::client_camera::CameraReference::Hero(episode)
+                            }
+                            None => crate::client_camera::CameraReference::Unavailable,
+                        }
+                    }
+                    None => crate::client_camera::CameraReference::Unavailable,
+                };
+                if let Some(cam) = &mut world.client_camera {
+                    cam.sample(&state, reference, at);
+                }
+            }
+            _ => {
+                if let Some(cam) = &mut world.client_camera {
+                    cam.error();
+                }
+            }
+        },
+        id::REPLAY_FLOAT_BANK if want_telemetry => match envelope.decode_for_format(format) {
+            Ok(Some(Message::ReplayFloatBank(bank))) => {
+                let episode = world
+                    .telemetry
+                    .as_ref()
+                    .and_then(|tel| tel.local_player_slot())
+                    .and_then(|slot| world.player_live_vehicle(slot))
+                    .map(|(episode, _)| episode);
+                if let Some(tel) = &mut world.telemetry {
+                    tel.sample(bank, episode, at);
+                }
+            }
+            _ => {
+                if let Some(tel) = &mut world.telemetry {
+                    tel.error();
+                }
+            }
+        },
+        _ => {}
     }
 }
 

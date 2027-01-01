@@ -13,11 +13,13 @@ use wrpl::recording::{PacketProvenance, TimestampOrigin};
 use wrpl::{Error, Result};
 
 use crate::budget::{Budget, map_entry};
+use crate::client_camera::{self, ClientCamera};
 use crate::clock::Clock;
 use crate::history::{self, History};
 use crate::mission::{self, Mission};
 use crate::projectiles::{self, Projectile, ProjectileClass, ProjectileCreation, Projectiles};
 use crate::state::*;
+use crate::telemetry::{self, AircraftTelemetry};
 use crate::timeline::{
     DAMAGE_BASELINE_PARTS, DamageBaseline, DamageChange, EntityTarget, GameplayKind, PartChange,
     TargetGap, Timeline, TimelineIssue, TimelineState, UnitTarget,
@@ -78,6 +80,12 @@ pub(crate) struct World {
     /// Present only while the mission is requested. Like the timeline, it never
     /// feeds back.
     pub(crate) mission: Option<mission::State>,
+    /// Present only while client camera history is requested. Like the timeline,
+    /// it never feeds back.
+    pub(crate) client_camera: Option<client_camera::State>,
+    /// Present only while client aircraft telemetry is requested. Like the
+    /// timeline, it never feeds back.
+    pub(crate) telemetry: Option<telemetry::State>,
 }
 
 /// Retained output of a finished pass.
@@ -92,6 +100,8 @@ pub(crate) struct Output {
     pub(crate) projectiles: Option<Projectiles>,
     pub(crate) states: Option<VehicleStates>,
     pub(crate) mission: Option<Mission>,
+    pub(crate) client_camera: Option<ClientCamera>,
+    pub(crate) telemetry: Option<AircraftTelemetry>,
 }
 
 /// Bounds and selections for retained reconstruction output.
@@ -128,6 +138,8 @@ impl World {
             projectiles: None,
             states: None,
             mission: None,
+            client_camera: None,
+            telemetry: None,
         }
     }
 
@@ -327,6 +339,38 @@ impl World {
         if let Some(m) = &mut self.mission {
             m.lose();
         }
+        if let Some(c) = &mut self.client_camera {
+            c.lose();
+        }
+        if let Some(t) = &mut self.telemetry {
+            t.lose();
+        }
+    }
+
+    /// Live vehicle episode currently owned by `slot`, with its latest recorded
+    /// [`UnitState`], if unambiguously established.
+    pub(crate) fn player_live_vehicle(
+        &self,
+        slot: PlayerSlot,
+    ) -> Option<(Episode, Option<UnitState>)> {
+        let player = self.players.get(&slot)?;
+        let episode = match self.association(slot, player) {
+            Association::Resolved(episode) => episode,
+            Association::Unresolved(_) | Association::Cleared => return None,
+        };
+        let state = self
+            .entities
+            .get(&episode.entity)
+            .filter(|e| e.episode == episode)
+            .and_then(|e| e.vehicle.as_ref())
+            .and_then(|v| v.state)
+            .map(|o| o.value);
+        Some((episode, state))
+    }
+
+    /// Live ECS episode matching `id` (vehicle, projectile, or other entity).
+    pub(crate) fn live_entity_episode(&self, id: EntityId) -> Option<Episode> {
+        self.entities.get(&id).map(|entity| entity.episode)
     }
 
     /// Whether entities can be live that this state does not know.
@@ -519,6 +563,8 @@ impl World {
             projectiles: self.projectiles.map(projectiles::State::finish),
             states: self.states.map(|s| s.finish(clock)),
             mission: self.mission.map(|m| m.finish(clock)),
+            client_camera: self.client_camera.map(|c| c.finish(clock)),
+            telemetry: self.telemetry.map(|t| t.finish(clock)),
             events: self.events,
             vehicles: self.vehicles.into_values().collect(),
             tracks: self

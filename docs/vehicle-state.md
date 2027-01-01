@@ -24,7 +24,7 @@ if let Some(vehicle) = states.vehicle(episode) {
 
 ## What is recorded
 
-**Confirmed** has static evidence from the game client and evidence from recordings. **Supported** has one strong source. "Tank" is unit type 3, "ship" is type 5. The wire format is in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.2.3/docs/format).
+**Confirmed** has static evidence from the game client and evidence from recordings. **Supported** has one strong source. "Tank" is unit type 3, "ship" is type 5. The wire format is in the [WRPL specification](https://github.com/bruno-kunert/wrpl/tree/v0.3.0/docs/format).
 
 | Value | Meaning | Confidence |
 |---|---|---|

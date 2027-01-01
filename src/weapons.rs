@@ -369,6 +369,10 @@ pub enum Firing {
 /// as the server passed them on 8 to 10 times a second. Neither is an input
 /// event, the direction of a barrel ([`Turret`]) or what the player saw.
 ///
+/// Present in **server recordings only** (absent from client recordings). This
+/// is a separate data source from client-only [`crate::client_camera::ClientCamera`]
+/// (`0x5803 / 0xD043`), which records the local player's client camera.
+///
 /// The client sends compressed values, so the steps are much coarser than `f32`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
